@@ -147,7 +147,7 @@ def find_soffice(cfg: MachineConfig | None = None) -> str | None:
 
 
 def _system_proxy() -> str | None:
-    """Best-effort detection of macOS / Windows system HTTP(S) proxy."""
+    """Best-effort detection of macOS / Windows system HTTP(S) or SOCKS proxy."""
     if sys.platform == "darwin":
         try:
             out = subprocess.run(
@@ -171,11 +171,20 @@ def _system_proxy() -> str | None:
                 server, _ = winreg.QueryValueEx(k, "ProxyServer")
                 if enabled and server:
                     server = str(server).strip()
+                    scheme = "http"
                     if "=" in server:
                         parts = dict(item.split("=", 1) for item in server.split(";") if "=" in item)
-                        server = parts.get("https") or parts.get("http") or next(iter(parts.values()), "")
+                        if parts.get("https"):
+                            server = parts["https"]
+                        elif parts.get("http"):
+                            server = parts["http"]
+                        elif parts.get("socks"):
+                            server = parts["socks"]
+                            scheme = "socks5"
+                        else:
+                            server = next(iter(parts.values()), "")
                     if server and "://" not in server:
-                        server = f"http://{server}"
+                        server = f"{scheme}://{server}"
                     return server or None
         except OSError:
             return None
@@ -194,6 +203,7 @@ def outbound_proxy(cfg: MachineConfig | None = None) -> str | None:
             return None
         return v
     for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        if os.environ.get(k):
-            return os.environ[k].strip()
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            return v
     return _system_proxy()

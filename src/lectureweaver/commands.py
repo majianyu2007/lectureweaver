@@ -1526,7 +1526,8 @@ def cmd_nb_sync(args):
         raise UserError(str(e))
     except Exception as e:  # noqa: BLE001
         kb.close()
-        raise UserError(f"NotebookLM 同步失败：{e}")
+        detail = str(e).strip() or type(e).__name__
+        raise UserError(f"NotebookLM 同步失败：{detail}")
     kb.close()
 
     courses = res.get("courses") or []

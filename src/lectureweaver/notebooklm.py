@@ -63,6 +63,12 @@ class NotebookLMIntegrationError(Exception):
     """User-facing error raised by NotebookLM build/login/sync operations."""
 
 
+def _format_exc(exc: BaseException) -> str:
+    """Return a non-empty summary for exceptions whose ``str(exc)`` may be blank."""
+    msg = str(exc).strip()
+    return msg or type(exc).__name__
+
+
 @dataclass
 class SourceItem:
     key: str
@@ -1275,7 +1281,7 @@ def web_login(
     except NotebookLMIntegrationError:
         raise
     except Exception as e:  # noqa: BLE001
-        err_s = str(e)
+        err_s = _format_exc(e)
         if "Executable doesn't exist" in err_s or "playwright install" in err_s:
             raise NotebookLMIntegrationError(
                 f"未能启动浏览器（{chosen}）：本机未检测到 Chrome/Edge，或尚未安装 Playwright 内置浏览器。\n"
@@ -1392,7 +1398,7 @@ def web_account_status(verify_online: bool = True) -> dict:
             "notebook_limit": None,
             "tier_label": "会话不可用或网络受阻",
             "notebook_count": None,
-            "error": str(e),
+            "error": _format_exc(e),
         }
 
 
@@ -1547,8 +1553,9 @@ async def _web_sync_with_client(
                             with contextlib.suppress(Exception):
                                 await client.sources.delete(remote_nb.id, orphan_id)
                         any_failed = True
-                        failed_items.append({"key": it.key, "title": it.title, "error": str(exc)})
-                        log(f"[{bundle.course_name}] ✗ 上传失败（已清理残留并跳过，下次 sync 可重试）：{it.title} — {exc}")
+                        err_msg = _format_exc(exc)
+                        failed_items.append({"key": it.key, "title": it.title, "error": err_msg})
+                        log(f"[{bundle.course_name}] ✗ 上传失败（已清理残留并跳过，下次 sync 可重试）：{it.title} — {err_msg}")
                         continue
 
                     old = tracked.get(it.key)
@@ -1921,8 +1928,9 @@ def _gdrive_sync_courses(
                     log(f"[{bundle.course_name}] ✗ Drive 上传失败（已跳过）：{it.title} — {exc}")
                     continue
                 except Exception as exc:  # noqa: BLE001
-                    failed_items.append({"key": it.key, "title": it.title, "error": str(exc)})
-                    log(f"[{bundle.course_name}] ✗ Drive 上传失败（已跳过）：{it.title} — {exc}")
+                    err_msg = _format_exc(exc)
+                    failed_items.append({"key": it.key, "title": it.title, "error": err_msg})
+                    log(f"[{bundle.course_name}] ✗ Drive 上传失败（已跳过）：{it.title} — {err_msg}")
                     continue
 
                 kb.x(

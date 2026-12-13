@@ -468,3 +468,95 @@ def test_web_account_status_awaits_async_get_account_email(isolated_env, monkeyp
     assert st["source_limit"] == 500
     assert "Ultra" in st["tier_label"]
     json.dumps(st)  # Must be JSON-serializable without unawaited coroutine objects
+
+
+def test_socks_proxy_dependency_and_httpx_clients(isolated_env, monkeypatch):
+    import asyncio
+    import os
+    import httpx
+    import socksio
+
+    assert socksio is not None
+
+    for proxy_url in ("socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"):
+        with httpx.Client(proxy=proxy_url) as client:
+            assert client is not None
+
+        async def _open_async(url: str = proxy_url):
+            async with httpx.AsyncClient(proxy=url) as aclient:
+                return aclient is not None
+
+        assert asyncio.run(_open_async())
+
+    # Verify with_outbound_proxy() works cleanly with SOCKS env proxies and restores env
+    for key in ("LW_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    with NB.with_outbound_proxy() as proxy:
+        assert proxy == "socks5://127.0.0.1:1080"
+        assert os.environ["HTTPS_PROXY"] == "socks5://127.0.0.1:1080"
+        assert os.environ["HTTP_PROXY"] == "socks5://127.0.0.1:1080"
+        assert ".nwafu.edu.cn" in os.environ["NO_PROXY"]
+
+        async def _open_env_async():
+            async with httpx.AsyncClient() as aclient:
+                return aclient is not None
+
+        assert asyncio.run(_open_env_async())
+    assert "HTTPS_PROXY" not in os.environ
+    assert "HTTP_PROXY" not in os.environ
+
+    monkeypatch.setenv("LW_PROXY", "socks5h://127.0.0.1:1080")
+    with NB.with_outbound_proxy() as proxy:
+        assert proxy == "socks5h://127.0.0.1:1080"
+        assert os.environ["HTTPS_PROXY"] == "socks5h://127.0.0.1:1080"
+    assert "HTTPS_PROXY" not in os.environ
+
+
+def test_outbound_proxy_detects_macos_socks_and_ignores_blank_env(isolated_env, monkeypatch):
+    from types import SimpleNamespace
+    from lectureweaver import config as cfg_mod
+
+    for key in ("LW_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ALL_PROXY", "   ")
+    monkeypatch.setattr(cfg_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        cfg_mod.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(
+            stdout="<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}\n"
+        ),
+    )
+    assert cfg_mod.outbound_proxy() == "socks5://127.0.0.1:1080"
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    assert cfg_mod.outbound_proxy() == "http://127.0.0.1:7890"
+
+    monkeypatch.setenv("LW_PROXY", "none")
+    assert cfg_mod.outbound_proxy() is None
+
+
+def test_nb_empty_exception_message_falls_back_to_type_name(kb, isolated_env, monkeypatch):
+    from types import SimpleNamespace
+    import httpx
+    import notebooklm
+    from lectureweaver import commands as CMD
+
+    NB.web_storage_path().write_text('{"cookies":[]}', "utf-8")
+
+    async def _timeout_from_storage(path, timeout=15.0):
+        raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(notebooklm.NotebookLMClient, "from_storage", _timeout_from_storage)
+    st = NB.web_account_status(verify_online=True)
+    assert st["online_ok"] is False
+    assert st["error"] == "ConnectTimeout"
+
+    def _timeout_sync(*args, **kwargs):
+        raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(NB, "sync_courses", _timeout_sync)
+    args = SimpleNamespace(course=None, term=None, backend="web", granularity=None, dry_run=True, json=False)
+    with pytest.raises(CMD.UserError, match=r"NotebookLM 同步失败：ConnectTimeout"):
+        CMD.cmd_nb_sync(args)
