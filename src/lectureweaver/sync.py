@@ -129,18 +129,39 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
         _upsert_course(kb, cid, term_code, c["name"], code, c["teacher"], sorted(c["class_ids"]), None, c["category"], now)
         for x in c["class_ids"]:
             by_class[x] = cid
+            for norm in _class_ids(x):
+                by_class[norm] = cid
+
+    # Seed fallback lookups from already-synced official courses in this term so
+    # a transient ehall failure (or --no-timetable) still resolves recordings to
+    # them instead of spawning duplicate ylb-* rows.
+    by_ylb: dict[str, str] = {}
+    known_name_cids: dict[str, set[str]] = defaultdict(set)
+    for code, c in courses_by_code.items():
+        known_name_cids[c["name"]].add(f"{term_code}:{code}")
+    for row in kb.q("SELECT id, name, class_ids, ylb_course_id FROM courses WHERE term=? AND code IS NOT NULL", term_code):
+        cid = row["id"]
+        known_name_cids[row["name"]].add(cid)
+        for x in loads(row["class_ids"], []):
+            by_class.setdefault(x, cid)
+            for norm in _class_ids(x):
+                by_class.setdefault(norm, cid)
+        if row["ylb_course_id"]:
+            by_ylb.setdefault(row["ylb_course_id"], cid)
 
     rec_courses = y.recording_courses(school_year, term_no) or []
     ylb_course_map: dict[str, str] = {}
     for rc in rec_courses:
         ids = _class_ids(rc.get("classIds"))
         cid = next((by_class[i] for i in ids if i in by_class), None)
+        if cid is None and rc.get("courseId") in by_ylb:
+            cid = by_ylb[rc["courseId"]]
         name = clean_course_name(rc.get("courseName", ""))
         if cid is None:
             # Name fallback (only when unique), else a ylb-only course.
-            cands = [k for k, v in courses_by_code.items() if v["name"] == name]
+            cands = sorted(known_name_cids.get(name) or ())
             if len(cands) == 1:
-                cid = f"{term_code}:{cands[0]}"
+                cid = cands[0]
                 rep.warnings.append(f"《{name}》按课程名关联到教务课表（教学班号不一致）")
             else:
                 cid = f"{term_code}:ylb-{rc['courseId']}"
@@ -148,7 +169,6 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
         kb.x("UPDATE courses SET ylb_course_id=? WHERE id=?", rc.get("courseId"), cid)
         ylb_course_map[rc["courseId"]] = cid
     kb.db.commit()
-    rep.courses = len(kb.q("SELECT id FROM courses WHERE term=?", term_code))
 
     # ---------------------------------------------------------- timetable rows
     if ehall_sessions:
@@ -197,6 +217,7 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
     # ---------------------------------------------------------- lectures
     before = {r["id"] for r in kb.q("SELECT id FROM lectures")}
     build_lectures(kb, term_code, cal)
+    rep.courses = len(kb.q("SELECT id FROM courses WHERE term=?", term_code))
     after = kb.q("SELECT id, match_status FROM lectures WHERE course_id IN (SELECT id FROM courses WHERE term=?)", term_code)
     rep.lectures = len(after)
     rep.new_lectures = len({r["id"] for r in after} - before)
@@ -235,10 +256,10 @@ def build_lectures(kb: KB, term_code: str, cal: TermCalendar | None) -> None:
     for r in recs:
         raw = loads(r["raw"], {})
         if r["course_table_detail_id"]:
-            key = (r["course_id"], "g", r["course_table_detail_id"])
+            key = ("g", r["course_table_detail_id"])
         else:
             d = (r["start_time"] or raw.get("startTime") or "")[:10] or "unknown"
-            key = (r["course_id"], "d", d)
+            key = ("d", r["course_id"], d)
         groups[key].append(r)
 
     adjustments = kb.get_setting(f"adjustments:{term_code}", []) or []
@@ -247,8 +268,31 @@ def build_lectures(kb: KB, term_code: str, cal: TermCalendar | None) -> None:
         tt[row["course_id"]].append(row)
 
     now = time.time()
-    for (course_id, kind, gkey), rs in groups.items():
+    for key, rs in groups.items():
         rs = sorted(rs, key=lambda r: (r["start_time"] or "", r["segment"] or 0))
+        if key[0] == "g":
+            kind, gkey = "g", key[1]
+            official_ids = [r["course_id"] for r in rs if r["course_code"]]
+            pool = official_ids or [r["course_id"] for r in rs]
+            group_course_id = max(dict.fromkeys(pool), key=pool.count)
+        else:
+            kind, group_course_id, gkey = "d", key[1], key[2]
+
+        existing = None
+        if kind == "g":
+            existing = kb.q1("SELECT * FROM lectures WHERE platform_group=?", gkey)
+        if existing is None:
+            # Keep the id of the lecture these recordings already belong to.
+            ids = [r["lecture_id"] for r in rs if r["lecture_id"]]
+            if ids:
+                existing = kb.q1("SELECT * FROM lectures WHERE id=?", max(dict.fromkeys(ids), key=ids.count))
+        if existing and existing["match_status"] == "manual" and existing["platform_group"] and existing["platform_group"] != (gkey if kind == "g" else None):
+            # Recordings the user merged into another lecture (lw lecture
+            # assign): they stay there, and must not overwrite its fields.
+            continue
+
+        old_course_id = existing["course_id"] if existing else group_course_id
+        course_id = _reconcile_course_id(kb, old_course_id, group_course_id) if existing else group_course_id
         course = kb.q1("SELECT * FROM courses WHERE id=?", course_id)
         notes: list[str] = []
         status = "matched"
@@ -339,14 +383,6 @@ def build_lectures(kb: KB, term_code: str, cal: TermCalendar | None) -> None:
             if missing:
                 notes.append(f"缺少第{','.join(map(str, missing))}节的录像")
 
-        existing = None
-        if kind == "g":
-            existing = kb.q1("SELECT * FROM lectures WHERE platform_group=?", gkey)
-        if existing is None:
-            # Keep the id of the lecture these recordings already belong to.
-            ids = [r["lecture_id"] for r in rs if r["lecture_id"]]
-            if ids:
-                existing = kb.q1("SELECT * FROM lectures WHERE id=?", max(set(ids), key=ids.count))
         code = course["code"] or course_id.split(":")[-1][:12]
         if existing:
             lid = existing["id"]
@@ -366,20 +402,18 @@ def build_lectures(kb: KB, term_code: str, cal: TermCalendar | None) -> None:
         teacher = next((r["teacher"] for r in rs if r["teacher"]), course["teacher"])
         room = next((r["room"] for r in rs if r["room"]), slot["room"] if slot else None)
         ldir = f"lectures/{term_code}/{_slug(code + '-' + course['name'])}/{lid}"
-        if existing and existing["match_status"] == "manual" and existing["platform_group"] and existing["platform_group"] != (gkey if kind == "g" else None):
-            # Recordings the user merged into another lecture (lw lecture
-            # assign): they stay there, and must not overwrite its fields.
-            continue
         if existing:
             manual = existing["match_status"] == "manual"
             kb.x(
-                """UPDATE lectures SET date=?, week=?, weekday=?, start_period=?, end_period=?, start_time=?, end_time=?,
+                """UPDATE lectures SET course_id=?, date=?, week=?, weekday=?, start_period=?, end_period=?, start_time=?, end_time=?,
                    room=?, teacher=?, match_status=?, match_note=?, updated_at=? WHERE id=?""",
-                d_str, week, wd, start_p, end_p, st, et, room, teacher,
+                course_id, d_str, week, wd, start_p, end_p, st, et, room, teacher,
                 existing["match_status"] if manual else status,
                 existing["match_note"] if manual else "；".join(dict.fromkeys(notes)),
                 now, lid,
             )
+            if course_id != old_course_id:
+                _migrate_lecture_course_refs(kb, lid, old_course_id, course_id)
         else:
             kb.x(
                 """INSERT INTO lectures(id,course_id,date,week,weekday,start_period,end_period,start_time,end_time,room,teacher,
@@ -388,14 +422,143 @@ def build_lectures(kb: KB, term_code: str, cal: TermCalendar | None) -> None:
                 gkey if kind == "g" else None, status, "；".join(dict.fromkeys(notes)), ldir, now, now,
             )
         for r in rs:
-            kb.x("UPDATE recordings SET lecture_id=?, role=? WHERE id=?", lid, roles.get(r["id"], "primary"), r["id"])
+            kb.x("UPDATE recordings SET lecture_id=?, course_id=?, role=? WHERE id=?", lid, course_id, roles.get(r["id"], "primary"), r["id"])
     # Drop lectures left empty by regrouping, but only if nothing refers to them.
     kb.x(
         """DELETE FROM lectures WHERE id NOT IN (SELECT DISTINCT lecture_id FROM recordings WHERE lecture_id IS NOT NULL)
            AND id NOT IN (SELECT lecture_id FROM stages) AND id NOT IN (SELECT lecture_id FROM notes WHERE lecture_id IS NOT NULL)
            AND match_status != 'manual'"""
     )
+    _prune_orphan_ylb_courses(kb, term_code)
     kb.db.commit()
+
+
+def _reconcile_course_id(kb: KB, old_course_id: str, new_course_id: str) -> str:
+    """Resolve an existing lecture's course_id when recordings moved courses.
+
+    Promotes temporary ``ylb-*`` courses (``code IS NULL``) to official
+    timetable courses, while never downgrading an official course back to
+    ``ylb-*``.
+    """
+    if old_course_id == new_course_id:
+        return old_course_id
+    old_c = kb.q1("SELECT code FROM courses WHERE id=?", old_course_id)
+    new_c = kb.q1("SELECT code FROM courses WHERE id=?", new_course_id)
+    if old_c and old_c["code"] and (not new_c or not new_c["code"]):
+        return old_course_id
+    return new_course_id
+
+
+def _norm_concept(name: str) -> str:
+    return re.sub(r"\s+", "", name).lower()
+
+
+def _migrate_lecture_course_refs(kb: KB, lecture_id: str, old_course_id: str, new_course_id: str) -> None:
+    """Keep denormalized course_id references aligned after a lecture changes course."""
+    kb.x("UPDATE recordings SET course_id=? WHERE lecture_id=? AND course_id=?", new_course_id, lecture_id, old_course_id)
+    kb.x("UPDATE search SET course_id=? WHERE lecture_id=? AND course_id=?", new_course_id, lecture_id, old_course_id)
+    kb.x("UPDATE notes SET course_id=? WHERE lecture_id=? AND course_id=?", new_course_id, lecture_id, old_course_id)
+
+    # Reconcile concepts tied to this lecture when no lecture still on old_course_id references them.
+    crows = kb.q(
+        """SELECT DISTINCT c.* FROM concepts c
+           JOIN concept_refs cr ON cr.concept_id = c.id
+           WHERE cr.lecture_id = ? AND c.course_id = ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM concept_refs cr2
+                 JOIN lectures l2 ON l2.id = cr2.lecture_id
+                 WHERE cr2.concept_id = c.id AND l2.course_id = ?
+             )""",
+        lecture_id, old_course_id, old_course_id,
+    )
+    if not crows:
+        return
+    target_concepts = {_norm_concept(r["name"]): r for r in kb.q("SELECT * FROM concepts WHERE course_id=?", new_course_id)}
+    for c in crows:
+        key = _norm_concept(c["name"])
+        dup = target_concepts.get(key)
+        if not dup:
+            kb.x("UPDATE concepts SET course_id=? WHERE id=?", new_course_id, c["id"])
+            target_concepts[key] = c
+            continue
+        # Merge into the existing concept under the target course.
+        merged_aliases = sorted(set(loads(dup["aliases"], [])) | set(loads(c["aliases"], [])))
+        kb.x(
+            "UPDATE concepts SET aliases=?, summary=COALESCE(NULLIF(summary, ''), ?) WHERE id=?",
+            dumps(merged_aliases), c["summary"], dup["id"],
+        )
+        kb.x(
+            "INSERT OR IGNORE INTO concept_refs(concept_id,lecture_id,t,note) SELECT ?,lecture_id,t,note FROM concept_refs WHERE concept_id=?",
+            dup["id"], c["id"],
+        )
+        kb.x("DELETE FROM concept_refs WHERE concept_id=?", c["id"])
+        kb.x(
+            "INSERT OR IGNORE INTO material_links(material_id,target_type,target_id,role,note) "
+            "SELECT material_id,'concept',?,role,note FROM material_links WHERE target_type='concept' AND target_id=?",
+            dup["id"], c["id"],
+        )
+        kb.x("DELETE FROM material_links WHERE target_type='concept' AND target_id=?", c["id"])
+        moved_ev = kb.x("UPDATE learning_events SET concept_id=? WHERE concept_id=?", dup["id"], c["id"]).rowcount
+        moved_mis = kb.x("UPDATE misconceptions SET concept_id=? WHERE concept_id=?", dup["id"], c["id"]).rowcount
+        old_manual = kb.q1("SELECT * FROM mastery WHERE concept_id=? AND manual=1", c["id"])
+        dup_manual = kb.q1("SELECT 1 FROM mastery WHERE concept_id=? AND manual=1", dup["id"])
+        if old_manual and not dup_manual:
+            kb.x(
+                "INSERT INTO mastery(concept_id,state,rationale,manual,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(concept_id) DO UPDATE SET state=excluded.state, rationale=excluded.rationale, manual=1, updated_at=excluded.updated_at",
+                dup["id"], old_manual["state"], old_manual["rationale"], old_manual["manual"], old_manual["updated_at"],
+            )
+        kb.x("DELETE FROM concepts WHERE id=?", c["id"])
+        if moved_ev or moved_mis:
+            from .learning import derive
+
+            derive(kb, dup["id"], store=True)
+
+
+def _prune_orphan_ylb_courses(kb: KB, term_code: str) -> int:
+    """Remove empty duplicate ``ylb-*`` courses that have been superseded by an official course."""
+    officials = kb.q("SELECT id, ylb_course_id, class_ids FROM courses WHERE term=? AND code IS NOT NULL", term_code)
+    if not officials:
+        return 0
+    official_ylb_ids = {r["ylb_course_id"] for r in officials if r["ylb_course_id"]}
+    official_class_ids: set[str] = set()
+    for r in officials:
+        for x in loads(r["class_ids"], []):
+            official_class_ids.add(x)
+            official_class_ids.update(_class_ids(x))
+
+    candidates = kb.q(
+        "SELECT id, ylb_course_id, class_ids, aliases, profile FROM courses WHERE term=? AND code IS NULL AND id LIKE ?",
+        term_code, f"{term_code}:ylb-%",
+    )
+    pruned = 0
+    for c in candidates:
+        cid = c["id"]
+        c_classes: set[str] = set()
+        for x in loads(c["class_ids"], []):
+            c_classes.add(x)
+            c_classes.update(_class_ids(x))
+        superseded = (c["ylb_course_id"] and c["ylb_course_id"] in official_ylb_ids) or bool(c_classes & official_class_ids)
+        if not superseded:
+            continue
+        prof = loads(c["profile"], {})
+        if loads(c["aliases"], []) or prof.get("note_prefs") or prof.get("no_nb") or prof.get("nb_granularity"):
+            continue
+        if (
+            kb.q1("SELECT 1 FROM lectures WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM recordings WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM timetable WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM notes WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM concepts WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM material_links WHERE target_type='course' AND target_id=?", cid)
+            or kb.q1("SELECT 1 FROM nb_notebooks WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM nb_sources WHERE course_id=?", cid)
+            or kb.q1("SELECT 1 FROM search WHERE course_id=?", cid)
+        ):
+            continue
+        kb.x("DELETE FROM courses WHERE id=?", cid)
+        pruned += 1
+    return pruned
 
 
 def _adjustment_for(adjs: list[dict], code, week, wd, a, b) -> str | None:
