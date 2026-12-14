@@ -76,6 +76,7 @@ lw status                       # 哪些完成、哪些不完整、哪些还没�
 lw search 除法 -c 数据库         # 某个概念/例题出自哪节课的哪个时间点
 lw learn status -c 数据库        # 知识点掌握情况（带依据）
 lw nb sync                      # 将课程导读、笔记与资料增量同步到 Google NotebookLM
+lw export -c 概率论 -f zip,pdf  # 导出可分享课程包（目录 / ZIP / 独立 HTML / 排版 PDF）
 lw update --check               # 检查 LectureWeaver 本体与核心协议库是否有更新
 lw backup create -o ~/Desktop
 ```
@@ -141,6 +142,20 @@ lw nb build -o ~/Desktop/nb     # 不联网，仅在本地导出清洗好的课�
 lw update --check               # 检查本体与协议库更新（lw update 执行升级）
 ```
 
+## 课程分享导出（`lw export`）与终端显示
+
+`lw export` 将任意课程或指定周次的笔记与引用截图导出为对外可分享的便携包（不同于将笔记写回本机 Obsidian 目录的 `lw note export`）：
+
+- **多种格式与预设**：支持目录（`dir`/`md`）、自包含压缩包（`zip`）、单文件离线网页（`html`）与 Chromium 排版 `pdf`（支持合集 `merged` / 逐课 `per-lecture` / `both`，带封面、目录、书签大纲与页码）；内置 `share`（默认，自动剥离 `file://` 本地路径、校园网登录链接、私密 frontmatter 与个人薄弱点）、`print`（A4 学术打印版式）、`study`（附课程导读与薄弱点索引）、`archive`（保留完整元信息并打包资料）四种预设，所有细粒度开关均可覆盖。
+- **离线高保真排版**：内置精简离线 KaTeX 渲染 LaTeX 公式（无需外网 CDN），支持 Obsidian Callout、Pygments 代码高亮、Pillow 图片格式转换/缩放与孤立图片剔除。
+- **终端进度与对齐**：全部 `lw` 命令在交互终端下自动使用 Rich 渲染中文对齐表格、状态卡片与实时进度条（如 `lw nb sync`、`lw process`、`lw sync`、`lw export`）；在管道非 TTY、`NO_COLOR=1` 或 `--no-color` 下自动回退为无转义纯文本，`--json` 始终保持纯 JSON 标准输出。
+
+```bash
+lw export -c 数据结构 -w 14 -f dir,zip,pdf,html -o ~/Desktop/ds-w14
+lw export -c 概率论 --preset print -f pdf --theme academic --page-size A4
+lw export -c 概率论 --dry-run --json            # 预览范围与图片体积，不写出文件
+```
+
 ## 备份与迁移
 
 `lw backup create` 生成一个 `.tar.gz`：SQLite 快照 + 转写/截图/资料/全部笔记版本 + 校验清单（不含密码、Cookie、API Key、本机路径、临时媒体）。新电脑上：
@@ -185,7 +200,7 @@ python scripts/gen_cli_doc.py
 
 - 测试在 macOS、Linux、Windows 上由 GitHub Actions 运行（`.github/workflows/ci.yml`）。
 
-代码结构：`platform/`（统一认证、云课堂、教务）、`sync.py`（课时与课表匹配）、`mp4index.py`/`visual.py`/`audio.py`/`asr.py`/`ocr.py`（媒体）、`pipeline.py`/`packet.py`（处理与学习包）、`notes.py`（渲染、版本、冲突）、`materials.py`、`search.py`、`learning.py`、`notebooklm.py`（NotebookLM 信源构建与增量同步）、`updater.py`（显式更新检查与升级）、`backup.py`、`consent.py`。
+代码结构：`platform/`（统一认证、云课堂、教务）、`sync.py`（课时与课表匹配）、`mp4index.py`/`visual.py`/`audio.py`/`asr.py`/`ocr.py`（媒体）、`pipeline.py`/`packet.py`（处理与学习包）、`notes.py`（渲染、版本、冲突）、`export.py`/`export_render.py`/`export_cli.py`（可配置课程分享导出与离线 HTML/PDF 排版）、`ui.py`（Rich 终端表格与进度显示）、`materials.py`、`search.py`、`learning.py`、`notebooklm.py`（NotebookLM 信源构建与增量同步）、`updater.py`（显式更新检查与升级）、`backup.py`、`consent.py`。
 
 ## 免责声明
 

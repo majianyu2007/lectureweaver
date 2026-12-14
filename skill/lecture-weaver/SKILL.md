@@ -17,7 +17,7 @@ description: 西农（NWAFU）个人课堂知识与学习助手。把云课堂�
 
 - 读取学习包、截图、资料、学习记录，意味着这些内容会发给你所在 AI 工具的模型服务商。`lw consent status` 中没有 `harness` 授权时：先用一两句话告诉用户“会发送哪些资料（课堂转写、截图、导入的资料、笔记、学习记录）、用途（整理笔记和讲解）、可以随时撤销”，**等用户明确同意后**再运行 `lw consent grant harness --scopes transcripts,screenshots,materials,notes,learning`。之后在这个范围内不再逐次询问。
 - 要使用新的云服务（如同步到 Google NotebookLM `notebooklm` / Google Drive `gdrive`，或云端语音识别 `asr:<名>`）或扩大范围：重新说明并征得同意（例如同步 NotebookLM 前说明会将清洗后的导读、笔记与课程资料上传至用户登录的 Google NotebookLM 账号，同意后运行 `lw consent grant notebooklm --scopes notes,materials,learning`）。授权发送资料 ≠ 授权花钱：不要擅自注册/开通付费服务，云端识别要设置 `--monthly-budget-minutes`。
-- 本地处理（whisper.cpp 语音识别、Apple Vision OCR、ffmpeg、LibreOffice 转换、`lw nb build` 本地打包）不需要授权。
+- 本地处理（whisper.cpp 语音识别、Apple Vision OCR、ffmpeg、LibreOffice 转换、`lw nb build` 本地打包、`lw export` 本地导出）不需要授权。
 
 ## 常用流程（详细步骤见 references/workflows.md）
 
@@ -31,6 +31,7 @@ description: 西农（NWAFU）个人课堂知识与学习助手。把云课堂�
 | “把实验指导书关联到课程，分清课上讲过什么和实验还要做什么” | `lw material add 文件 -c 课程 --role lab_guide` → `lw material suggest` → 用户确认后 `lw material link -l` → 对照学习包写 `--kind topic` 笔记 |
 | “这份笔记换成适合复习的组织方式，保留我自己补充的理解” | `lw note show <课时ID> --draft`（含用户在 Obsidian 的修改，草稿标记）→ 新草稿**原样保留**用户补充的内容 → `lw note save ... --style 复习版` |
 | “把课程资料和笔记同步到 NotebookLM” | `lw nb status` 查看登录态、付费配额（50/300）与差异 → 未登录时 `lw nb login`（自动打开本机浏览器捕获会话）→ 用户同意后 `lw consent grant notebooklm --scopes notes,materials,learning` → `lw nb sync [-c 课程]`（副科排除用 `lw course set <课程> --no-nb`） |
+| “把某门课的笔记和截图导出成可分享的 PDF / ZIP / 独立 HTML” | `lw export -c <课程> [-w 周次] [--preset share\|print\|study\|archive] -f dir,zip,pdf,html -o <路径>`（默认 `share` 预设自动剥离本机 `file://` 与校园网登录链接；可用 `--dry-run` 预览；与写回本地笔记目录的 `lw note export` 区分） |
 | “检查一下 LectureWeaver 有没有新版本并升级” | `lw update --check` 查看本体与 `nwafu-cas`/`notebooklm-py` 更新 → 用户确认后 `lw update` |
 | “备份整个知识库，换电脑后继续学” | `lw backup create`；新电脑上 `lw backup restore 文件` → `lw init --notes 目录` → `lw auth login --gui` → `lw note export` → `lw learn next` |
 

@@ -243,3 +243,46 @@
   - `--yes/-y` 直接执行更新
 - **`lw skill install`** — 把 Skill 安装到 Claude Code / Codex / Antigravity (agy) / oh-my-pi 的 skills 目录（优先链接，Windows 无权限时复制）
   - `--target` 默认 claude、codex 和 agy
+- **`lw export`** — 将课程笔记与截图导出为可分享的目录、ZIP 归档、排版 PDF 或独立单文件 HTML。默认采用 share 预设（隐藏本机 file:// 路径与校园网登录链接、去除私密 frontmatter/来源块，仅打包被引用的截图）；任意参数均可覆盖预设。
+  - `--course/-c` 课程名/别名/课程号（模糊匹配，可多次指定）
+  - `--all-courses` 导出当前学期所有已有笔记的课程
+  - `--term` 学期，如 2026-2027-1（默认最新学期）
+  - `--week/-w` 教学周，如 14 或 10-14
+  - `--since` 起始日期（含），如 2026-12-01 或 12-01
+  - `--until` 结束日期（含），如 2026-12-14 或 12-14
+  - `--lecture/-l` 指定课时 ID（可多次）
+  - `--kind` 笔记类型（逗号分隔或多次指定）：all / lecture / topic / summary(review) / cards / explain（默认 all）
+  - `--format/-f` 导出格式（逗号分隔或多次指定）：dir(md) / zip / pdf / html / all（默认 zip）
+  - `--output/-o` 输出目录；单课程单文件格式时也可直接填 .zip / .pdf / .html 文件路径（默认 ./<课程名>-导出）
+  - `--pdf-mode` PDF 组织方式：merged（合集一册，默认）/ per-lecture（逐课分册）/ both（两者都生成）
+  - `--merge-md` 在 dir/zip 中额外生成单文件合集 Markdown
+  - `--preset` 预设方案：share（对外分享，默认）/ print（打印优化）/ study（复习备考含导读与薄弱点）/ archive（完整归档）
+  - `--time-links/--campus-links` 课堂时间链接处理：plain（纯文本 [14:08]）/ keep（保留校园网链接）/ strip（移除）
+  - `--material-links` 本地资料 file:// 链接处理：text（纯文本书名页码）/ bundle（打包资料并改相对链接）/ strip（移除）/ keep（保留原链接）
+  - `--frontmatter/--no-frontmatter` Markdown 是否保留 YAML frontmatter
+  - `--provenance/--no-provenance` 是否保留底部来源说明块（lw:sources）
+  - `--ai-tips/--no-ai-tips` 是否保留 [!tip] AI 补充框
+  - `--index/--no-index` dir/zip 是否生成 README.md 目录索引
+  - `--guide/--no-guide` 是否包含课程导读页（00-课程导读）
+  - `--learning/--no-learning` 导读页中是否包含个人薄弱点与知识点掌握索引
+  - `--materials/--no-materials` 是否附带打包课程关联资料到 materials/
+  - `--expand-callouts/--no-expand-callouts` 是否展开折叠 callout（如 [!question]-）
+  - `--images` 图片处理：copy（复制到 assets/）/ embed（内嵌 base64）/ omit（省略）
+  - `--image-format` 图片格式转换：keep（原格式）/ webp / png / jpg
+  - `--image-max-width` 图片最大宽度像素（0=保持原图尺寸；默认 1600）
+  - `--image-quality` webp/jpg 压缩质量（1–100，默认 85）
+  - `--theme` 视觉主题：clean（默认）/ academic / warm / compact
+  - `--page-size` PDF 纸张尺寸：A4（默认）/ Letter / B5 / A5
+  - `--margin` PDF 页边距：如 18mm 或 compact / normal / wide
+  - `--font-size` 正文字号，如 10.5pt 或 10
+  - `--line-height` 正文行高（默认 1.68）
+  - `--cover/--no-cover` 是否生成封面页
+  - `--toc/--no-toc` 是否生成目录页
+  - `--page-break` 课间分页：lecture（每课新页）/ none（连续排版）
+  - `--header-footer/--no-header-footer` PDF 是否显示页眉页脚
+  - `--page-numbers/--no-page-numbers` PDF 页脚是否显示页码
+  - `--math` 数学公式渲染：katex（离线 KaTeX，默认）/ plain（纯文本代码）
+  - `--title` 自定义导出标题（默认课程名）
+  - `--author` 自定义作者/整理者署名（默认不显示）
+  - `--browser` PDF 渲染浏览器：chrome / msedge / chromium 或可执行文件路径
+  - `--dry-run` 仅预览匹配的课程、笔记、图片规模与生效配置，不写出文件

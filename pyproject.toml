@@ -35,6 +35,9 @@ dependencies = [
     "python-pptx>=0.6.23",
     "keyring>=25.0",
     "notebooklm-py[browser]>=0.8.0",
+    "rich>=13.7",
+    "markdown-it-py>=3.0",
+    "Pygments>=2.17",
 ]
 
 [project.optional-dependencies]
@@ -52,7 +55,13 @@ lectureweaver = "lectureweaver.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lectureweaver"]
-artifacts = ["src/lectureweaver/native/*.swift"]
+artifacts = [
+    "src/lectureweaver/native/*.swift",
+    "src/lectureweaver/assets/katex/katex.min.js",
+    "src/lectureweaver/assets/katex/katex.min.css",
+    "src/lectureweaver/assets/katex/LICENSE",
+    "src/lectureweaver/assets/katex/fonts/*.woff2",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
