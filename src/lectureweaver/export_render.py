@@ -570,9 +570,9 @@ def _theme_vars(theme: str, opts: RenderOptions) -> str:
     if theme == "compact" and abs(line_height - 1.68) < 1e-6:
         line_height = 1.48
 
-    sans_stack = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-    serif_stack = '"Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", Georgia, serif'
-    mono_stack = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", "Cascadia Code", "PingFang SC", monospace'
+    sans_stack = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+    serif_stack = '"Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "AR PL UMing CN", "SimSun", Georgia, serif'
+    mono_stack = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", "Cascadia Code", "Noto Sans Mono CJK SC", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", monospace'
 
     palettes = {
         "clean": {
@@ -1545,9 +1545,10 @@ def _pdf_margin_dict(margin_str: str, header_footer: bool) -> dict[str, str]:
 def _header_footer_templates(opts: RenderOptions) -> tuple[str, str]:
     left_label = html.escape(opts.title or opts.course_name or "LectureWeaver")
     right_label = html.escape(opts.term or "")
+    hf_font = "'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC','WenQuanYi Zen Hei',sans-serif"
     header = (
         '<div style="width:100%;font-size:8px;color:#64748b;'
-        "font-family:'PingFang SC','Microsoft YaHei',sans-serif;"
+        f"font-family:{hf_font};"
         'padding:0 14mm;display:flex;justify-content:space-between;align-items:center;'
         'border-bottom:0.5px solid #e2e8f0;padding-bottom:3px;margin-bottom:4px;">'
         f"<span>{left_label}</span><span>{right_label}</span>"
@@ -1556,7 +1557,7 @@ def _header_footer_templates(opts: RenderOptions) -> tuple[str, str]:
     if opts.page_numbers:
         footer = (
             '<div style="width:100%;font-size:8px;color:#64748b;'
-            "font-family:'PingFang SC','Microsoft YaHei',sans-serif;"
+            f"font-family:{hf_font};"
             'padding:0 14mm;display:flex;justify-content:center;align-items:center;">'
             '<span>第 <span class="pageNumber"></span> / <span class="totalPages"></span> 页</span>'
             "</div>"
@@ -1564,6 +1565,44 @@ def _header_footer_templates(opts: RenderOptions) -> tuple[str, str]:
     else:
         footer = "<div></div>"
     return header, footer
+
+
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def has_linux_cjk_font() -> bool | None:
+    """Return whether fontconfig on Linux knows at least one Chinese font.
+
+    Returns ``None`` on non-Linux systems or if ``fc-list`` is unavailable/fails.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    fc_list = shutil.which("fc-list")
+    if not fc_list:
+        return None
+    try:
+        r = subprocess.run(
+            [fc_list, ":lang=zh", "family"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return bool(r.stdout.strip())
+
+
+def check_pdf_cjk_font_warning(html_text: str) -> str | None:
+    """Return an actionable warning if rendering CJK HTML on Linux without CJK fonts."""
+    if _CJK_CHAR_RE.search(html_text) and has_linux_cjk_font() is False:
+        return (
+            "当前 Linux 环境未检测到中文字体（fc-list :lang=zh 为空），PDF 中的中文可能显示为空白/方框；"
+            "建议安装中文字体（如 Ubuntu/Debian: sudo apt install fonts-noto-cjk）"
+        )
+    return None
 
 
 def _collect_outline_nodes(root_outline: Any) -> list[Any]:
@@ -1661,6 +1700,9 @@ def render_html_to_pdf(
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
     warnings: list[str] = []
     math_errors: list[str] = []
+    cjk_warn = check_pdf_cjk_font_warning(html_text)
+    if cjk_warn:
+        warnings.append(cjk_warn)
 
     # Write document.html directly inside work_dir (if given) so relative asset paths resolve cleanly
     if work_dir is not None:

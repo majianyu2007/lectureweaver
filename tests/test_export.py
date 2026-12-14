@@ -428,6 +428,58 @@ def test_real_pdf_merged_and_per_lecture_with_pypdf(kb, tmp_path):
     import unicodedata
 
     full_text = unicodedata.normalize("NFKC", "\n".join(page.extract_text() or "" for page in reader.pages))
+    assert "\x00" not in full_text
     assert "单因素方差分析" in full_text
     assert "广度优先遍历" in full_text
     assert "file://" not in full_text.replace("file:///Users/secret/path", "")
+
+
+def test_linux_cjk_font_detection_and_warning(monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert ER.has_linux_cjk_font() is None
+    assert ER.check_pdf_cjk_font_warning("<h1>单因素方差分析</h1>") is None
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/fc-list" if cmd == "fc-list" else None)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
+    )
+    assert ER.has_linux_cjk_font() is False
+    warn = ER.check_pdf_cjk_font_warning("<h1>单因素方差分析</h1>")
+    assert warn is not None and "fonts-noto-cjk" in warn
+    assert ER.check_pdf_cjk_font_warning("<h1>Pure ASCII</h1>") is None
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="Noto Sans CJK SC\n", stderr=""),
+    )
+    assert ER.has_linux_cjk_font() is True
+    assert ER.check_pdf_cjk_font_warning("<h1>单因素方差分析</h1>") is None
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    assert ER.has_linux_cjk_font() is None
+    assert ER.check_pdf_cjk_font_warning("<h1>单因素方差分析</h1>") is None
+
+
+def test_pdf_font_stacks_include_linux_cjk_fallbacks():
+    opts = ER.RenderOptions(title="概率与算法", course_name="概率与算法", term="2026-2027-1", theme="academic")
+    built = ER.build_html_document(
+        [ER.NoteSection(anchor="s1", title="测试", eyebrow="2026-12-07", markdown="正文 `代码`")],
+        opts,
+    )
+    assert "Noto Sans CJK SC" in built.html
+    assert "Noto Serif CJK SC" in built.html
+    assert "WenQuanYi Zen Hei" in built.html
+    assert "Noto Sans Mono CJK SC" in built.html
+
+    header, footer = ER._header_footer_templates(opts)
+    assert "Noto Sans CJK SC" in header
+    assert "Noto Sans CJK SC" in footer

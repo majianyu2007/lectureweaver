@@ -1217,7 +1217,9 @@ def export_courses(
                         )
                     except ExportRenderError as e:
                         raise ExportError(str(e)) from e
-                    rep.warnings.extend(pdf_res.warnings)
+                    for w in pdf_res.warnings:
+                        if w not in rep.warnings:
+                            rep.warnings.append(w)
                     rep.artifacts.append(
                         ExportArtifact(format="pdf", path=str(pdf_res.path), size_bytes=pdf_res.path.stat().st_size, pages=pdf_res.pages)
                     )
@@ -1242,7 +1244,9 @@ def export_courses(
                             )
                         except ExportRenderError as e:
                             raise ExportError(str(e)) from e
-                        rep.warnings.extend(pdf_res.warnings)
+                        for w in pdf_res.warnings:
+                            if w not in rep.warnings:
+                                rep.warnings.append(w)
                         rep.artifacts.append(
                             ExportArtifact(format="pdf", path=str(pdf_res.path), size_bytes=pdf_res.path.stat().st_size, pages=pdf_res.pages)
                         )
