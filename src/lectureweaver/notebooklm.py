@@ -45,7 +45,7 @@ from .kb import KB, loads, try_lock
 from .learning import STATE_NAMES, overview as learning_overview
 from .materials import CODE_EXT, is_garbled, sha256_file
 from .notes import NoteError, PROV_END, PROV_START, safe_name, strip_frontmatter, sync_in, version_text
-from .secrets import delete_secret, get_secret, set_secret, write_private
+from .secrets import delete_secret, get_secret, has_secret, set_secret, write_private
 
 GRANULARITIES = ("auto", "lecture", "week", "stage", "course")
 BACKENDS = ("web", "gdrive")
@@ -1768,8 +1768,12 @@ def gdrive_logout(forget_client: bool = False) -> bool:
     return removed
 
 
-def gdrive_account_status() -> dict:
-    has_client = bool(get_secret(GDRIVE_CLIENT_KEY))
+def gdrive_account_status(include_scope: bool = True) -> dict:
+    has_client = has_secret(GDRIVE_CLIENT_KEY)
+    if not has_secret(GDRIVE_TOKEN_KEY):
+        return {"logged_in": False, "has_client_config": has_client, "scope": None}
+    if not include_scope:
+        return {"logged_in": True, "has_client_config": has_client, "scope": None}
     raw_tok = get_secret(GDRIVE_TOKEN_KEY)
     if not raw_tok:
         return {"logged_in": False, "has_client_config": has_client, "scope": None}

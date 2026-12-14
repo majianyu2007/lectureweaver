@@ -24,7 +24,7 @@ from .platform.cas import AuthError, CasClient, LoginRequired, PrompterUi, conve
 from .platform.ehall import EhallTimetable
 from .platform.ylb import SSO_SERVICE, YlbClient, YlbToken, token_from_json, token_to_json
 from .prompt import Prompter
-from .secrets import SessionStore, get_secret, set_secret, delete_secret
+from .secrets import SessionStore, delete_secret, get_secret, has_secret, set_secret
 
 
 def password_account(username: str) -> str:
@@ -77,6 +77,7 @@ class Session:
         """
         ui = PrompterUi(prompter)
         self.cas.ensure_fingerprint()
+        password_saved = False
         try:
             if qr:
                 save_password = False
@@ -86,7 +87,12 @@ class Session:
                 if password is None:
                     password = get_secret(password_account(username)) or prompter.ask(f"统一身份认证密码（{username}）", secret=True)
                 if save_password:
-                    self.cas.on_first_factor_ok = lambda: set_secret(password_account(username), password)
+                    def _save_first_factor() -> None:
+                        nonlocal password_saved
+                        set_secret(password_account(username), password)
+                        password_saved = True
+
+                    self.cas.on_first_factor_ok = _save_first_factor
                 self.cfg.username = username
                 self.cfg.save()
                 last = interactive.login(self.cas, username, password, ui, service=SSO_SERVICE, totp_secret=totp_secret)
@@ -100,7 +106,7 @@ class Session:
         if username:
             self.cfg.username = username
             self.cfg.save()
-        if save_password and username and password:
+        if save_password and not password_saved and username and password:
             set_secret(password_account(username), password)
         self._ylb = None
         self.save()
@@ -146,7 +152,7 @@ class Session:
         names = {c.name for c in jar.jar}
         st = {
             "username": self.cfg.username or None,
-            "password_in_keychain": bool(self.cfg.username and get_secret(password_account(self.cfg.username))),
+            "password_in_keychain": bool(self.cfg.username and has_secret(password_account(self.cfg.username))),
             "castgc_cookie": "CASTGC" in names,
             "trusted_device_cookie": cas_mod.has_trusted_device(jar),
             "ylb_token_age_min": round((time.time() - self.ylb_token.obtained_at) / 60, 1) if self.ylb_token else None,

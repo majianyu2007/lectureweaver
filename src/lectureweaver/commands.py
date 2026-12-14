@@ -1779,12 +1779,12 @@ def cmd_provider_key(args):
 
 
 def cmd_provider_list(args):
-    from .secrets import get_secret
+    from .secrets import has_secret
 
     kb = _kb()
     prov = kb.get_setting("providers", {}) or {}
     kb.close()
-    out = {k: {**v, "has_key": bool(get_secret(f"apikey:{k}"))} for k, v in prov.items()}
+    out = {k: {**v, "has_key": has_secret(f"apikey:{k}")} for k, v in prov.items()}
     if _is_json(args):
         ui.emit_json(out)
         return
@@ -2433,7 +2433,7 @@ def cmd_doctor(args):
 
     from .asr import whisper_available
     from .config import MachineConfig, find_soffice
-    from .secrets import get_secret
+    from .secrets import has_secret
     from .session import password_account
 
     jmode = _is_json(args)
@@ -2464,7 +2464,7 @@ def cmd_doctor(args):
         add("笔记目录", bool(cfg.notes_dir), cfg.notes_dir or "未设置", "lw init --notes <Obsidian Vault 中的文件夹>")
         from .secrets import backend_name
 
-        add("学号与密码", bool(cfg.username and get_secret(password_account(cfg.username))), f"{cfg.username or '未登录'}（密码存放：{backend_name()}）", "lw auth login --gui")
+        add("学号与密码", bool(cfg.username and has_secret(password_account(cfg.username))), f"{cfg.username or '未登录'}（密码存放：{backend_name()}）", "lw auth login --gui")
         import nwafu_cas
 
         add("统一身份认证库", True, f"nwafu-cas {nwafu_cas.__version__}（学校页面是否改版：nwafu-cas doctor）", "")
@@ -2480,7 +2480,7 @@ def cmd_doctor(args):
         from . import notebooklm as NB
 
         nb_web = NB.web_account_status(verify_online=False)
-        nb_gd = NB.gdrive_account_status()
+        nb_gd = NB.gdrive_account_status(include_scope=False)
         nb_consent = allowed(kb, "notebooklm", NB.CONSENT_SCOPES) or allowed(kb, "gdrive", NB.CONSENT_SCOPES)
         nb_logged = nb_web["logged_in"] or nb_gd["logged_in"]
         nb_parts = []
