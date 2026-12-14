@@ -35,6 +35,7 @@ from .export_render import (
     THEMES,
     ExportRenderError,
     NoteSection,
+    PdfBrowserSession,
     RenderOptions,
     build_html_document,
     normalize_margin,
@@ -53,10 +54,15 @@ TIME_LINK_MODES = ("plain", "keep", "strip")
 MATERIAL_LINK_MODES = ("text", "bundle", "strip", "keep")
 IMAGE_MODES = ("copy", "embed", "omit")
 IMAGE_FORMATS = ("keep", "webp", "png", "jpg")
+PDF_IMAGE_FORMATS = ("auto", "jpg", "png", "keep")
 PAGE_BREAK_MODES = ("lecture", "none")
 MATH_MODES = ("katex", "plain")
 KIND_ALIASES = {"summary": "review"}
 VALID_KINDS = ("lecture", "review", "topic", "cards", "explain")
+_MARKDOWN_EXTS = (".md", ".markdown")
+_IMAGE_EXTS = (".webp", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".bmp")
+_PDF_AUTO_MAX_WIDTH = 1440
+_PDF_AUTO_PNG_THRESHOLD = 64 * 1024
 
 
 class ExportError(Exception):
@@ -68,6 +74,7 @@ class ExportConfig:
     # Selection
     courses: list[str] = field(default_factory=list)
     all_courses: bool = False
+    inputs: list[str] = field(default_factory=list)
     term: str | None = None
     week: str | None = None
     since: str | None = None
@@ -92,6 +99,7 @@ class ExportConfig:
     include_guide: bool = False
     include_learning: bool = False
     include_materials: bool = False
+    materials_pdf: bool = False
     expand_callouts: bool = False
     expand_callouts_explicit: bool = False
 
@@ -99,7 +107,9 @@ class ExportConfig:
     images: str = "copy"  # copy | embed | omit
     image_format: str = "keep"  # keep | webp | png | jpg
     image_max_width: int = 1600  # 0 = original
-    image_quality: int = 85
+    image_quality: int = 80
+    pdf_image_format: str = "auto"  # auto | jpg | png | keep
+    pdf_image_max_width: int | None = None  # None = auto (1440 in auto mode, else image_max_width); 0 = original
 
     # Typography & layout (HTML / PDF)
     theme: str = "clean"
@@ -133,11 +143,13 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "include_guide": False,
         "include_learning": False,
         "include_materials": False,
+        "materials_pdf": False,
         "expand_callouts": False,
         "images": "copy",
         "image_format": "keep",
         "image_max_width": 1600,
-        "image_quality": 85,
+        "image_quality": 80,
+        "pdf_image_format": "auto",
         "theme": "clean",
         "page_size": "A4",
         "margin": "18mm",
@@ -157,11 +169,13 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "include_guide": False,
         "include_learning": False,
         "include_materials": False,
+        "materials_pdf": False,
         "expand_callouts": True,
         "images": "copy",
         "image_format": "keep",
         "image_max_width": 1600,
-        "image_quality": 88,
+        "image_quality": 85,
+        "pdf_image_format": "auto",
         "theme": "academic",
         "page_size": "A4",
         "margin": "18mm",
@@ -181,11 +195,13 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "include_guide": True,
         "include_learning": True,
         "include_materials": False,
+        "materials_pdf": False,
         "expand_callouts": True,
         "images": "copy",
         "image_format": "keep",
         "image_max_width": 1600,
-        "image_quality": 85,
+        "image_quality": 80,
+        "pdf_image_format": "auto",
         "theme": "warm",
         "page_size": "A4",
         "margin": "18mm",
@@ -205,11 +221,13 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "include_guide": True,
         "include_learning": True,
         "include_materials": True,
+        "materials_pdf": False,
         "expand_callouts": False,
         "images": "copy",
         "image_format": "keep",
         "image_max_width": 0,
-        "image_quality": 92,
+        "image_quality": 90,
+        "pdf_image_format": "auto",
         "theme": "clean",
         "page_size": "A4",
         "margin": "18mm",
@@ -228,9 +246,15 @@ def make_config(preset: str = "share", **overrides: Any) -> ExportConfig:
         raise ExportError(f"不支持的预设：{preset}（可选：{' / '.join(PRESETS)}）")
     base = dict(PRESET_DEFAULTS[preset])
     base["preset"] = preset
+    pdf_mode_provided = overrides.get("pdf_mode") is not None
     for k, v in overrides.items():
         if v is not None:
             base[k] = v
+    # Standalone --input defaults to per-lecture (per-file) PDF when --pdf-mode was not explicitly set
+    if not pdf_mode_provided and base.get("inputs") and not (
+        base.get("courses") or base.get("all_courses") or base.get("lectures")
+    ):
+        base["pdf_mode"] = "per-lecture"
     cfg = ExportConfig(**base)
     validate_config(cfg)
     return cfg
@@ -290,8 +314,12 @@ def validate_config(cfg: ExportConfig) -> None:
         raise ExportError(f"不支持的图片模式：{cfg.images}")
     if cfg.image_format not in IMAGE_FORMATS:
         raise ExportError(f"不支持的图片格式：{cfg.image_format}")
+    if cfg.pdf_image_format not in PDF_IMAGE_FORMATS:
+        raise ExportError(f"不支持的 PDF 图片格式：{cfg.pdf_image_format}（可选：{' / '.join(PDF_IMAGE_FORMATS)}）")
     if cfg.image_max_width < 0:
         raise ExportError("--image-max-width 不能为负数")
+    if cfg.pdf_image_max_width is not None and cfg.pdf_image_max_width < 0:
+        raise ExportError("--pdf-image-max-width 不能为负数")
     if not (1 <= cfg.image_quality <= 100):
         raise ExportError("--image-quality 须在 1–100 之间")
     if cfg.theme not in THEMES:
@@ -323,7 +351,162 @@ def _parse_week_range(week_str: str) -> tuple[int, int]:
     return a, b
 
 
-def _select_courses(kb: KB, cfg: ExportConfig) -> list[dict]:
+def _natural_sort_key(text: str) -> list[int | str]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
+
+
+def _extract_markdown_title(raw_text: str, fallback: str) -> str:
+    body = strip_frontmatter(raw_text)
+    m = re.search(r"^\s*#\s+(.+?)\s*#*\s*$", body, re.M)
+    if m:
+        return m.group(1).strip()
+    m_fm = re.match(r"\A---\n(.*?)\n---\n", raw_text, re.S)
+    if m_fm:
+        m_t = re.search(r"^title\s*:\s*[\"']?(.+?)[\"']?\s*$", m_fm.group(1), re.M)
+        if m_t:
+            return m_t.group(1).strip()
+    return fallback
+
+
+def _index_root_images(root: Path) -> dict[str, Path]:
+    """Index non-hidden image files under ``root`` by lowercase filename for Obsidian embeds."""
+    index: dict[str, Path] = {}
+    if not root.is_dir():
+        return index
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            p = Path(dirpath) / fname
+            if p.suffix.lower() in _IMAGE_EXTS:
+                key = fname.lower()
+                if key not in index:
+                    index[key] = p.resolve()
+    return index
+
+
+def _collect_md_files_in_dir(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            p = Path(dirpath) / fname
+            if p.suffix.lower() in _MARKDOWN_EXTS and p.is_file():
+                found.append(p.resolve())
+    found.sort(key=lambda p: _natural_sort_key(p.relative_to(root).as_posix()))
+    return found
+
+
+def _make_input_notes(files: list[Path], root: Path) -> list[tuple[dict, str]]:
+    notes_with_text: list[tuple[dict, str]] = []
+    used_stems: set[str] = set()
+    for idx, fp in enumerate(files, 1):
+        try:
+            rel = fp.relative_to(root)
+        except ValueError:
+            rel = Path(fp.name)
+        raw_text = fp.read_text("utf-8", errors="replace")
+        if rel.parent == Path("."):
+            base_stem = safe_name(rel.stem, 80)
+        else:
+            base_stem = safe_name("-".join((*rel.parent.parts, rel.stem)), 80)
+        stem = base_stem
+        n_dup = 2
+        while stem in used_stems:
+            stem = f"{base_stem}_{n_dup}"
+            n_dup += 1
+        used_stems.add(stem)
+        title = _extract_markdown_title(raw_text, rel.stem)
+        eyebrow = rel.parent.as_posix() if rel.parent != Path(".") else ""
+        note_dict = {
+            "id": f"input_{idx:03d}_{stem}",
+            "kind": "document",
+            "title": title,
+            "_source_file": fp,
+            "_source_root": root,
+            "_export_stem": stem,
+            "_eyebrow": eyebrow,
+        }
+        notes_with_text.append((note_dict, raw_text))
+    return notes_with_text
+
+
+def _collect_input_targets(cfg: ExportConfig) -> list[dict]:
+    """Resolve ``cfg.inputs`` (files and/or directories) into synthetic export target dicts."""
+    targets: list[dict] = []
+    standalone_files: list[Path] = []
+
+    def _flush_standalone() -> None:
+        if not standalone_files:
+            return
+        files = list(standalone_files)
+        standalone_files.clear()
+        if len(files) == 1:
+            f0 = files[0]
+            root = f0.parent
+            name = f0.stem
+        else:
+            try:
+                common = Path(os.path.commonpath([str(p.parent) for p in files]))
+            except ValueError:
+                common = files[0].parent
+            root = common
+            name = cfg.title or common.name or "markdown-export"
+        raw_notes = _make_input_notes(files, root)
+        targets.append(
+            {
+                "id": f"input:{safe_name(name, 40)}",
+                "name": name,
+                "term": "",
+                "_is_input": True,
+                "_input_root": root,
+                "_raw_notes": raw_notes,
+                "_image_index": _index_root_images(root),
+            }
+        )
+
+    for raw in cfg.inputs:
+        p = Path(raw).expanduser().resolve()
+        if not p.exists():
+            raise ExportError(f"输入路径不存在：{raw}")
+        if p.is_file():
+            if p.suffix.lower() not in _MARKDOWN_EXTS:
+                raise ExportError(f"不支持的输入文件（仅支持 .md / .markdown 或目录）：{raw}")
+            standalone_files.append(p)
+        elif p.is_dir():
+            _flush_standalone()
+            md_files = _collect_md_files_in_dir(p)
+            if not md_files:
+                raise ExportError(f"目录中未找到任何 Markdown (.md) 文件：{raw}")
+            raw_notes = _make_input_notes(md_files, p)
+            targets.append(
+                {
+                    "id": f"input:{safe_name(p.name, 40)}",
+                    "name": p.name,
+                    "term": "",
+                    "_is_input": True,
+                    "_input_root": p,
+                    "_raw_notes": raw_notes,
+                    "_image_index": _index_root_images(p),
+                }
+            )
+        else:
+            raise ExportError(f"输入路径不可读取：{raw}")
+
+    _flush_standalone()
+    return targets
+
+
+def _select_courses(kb: KB | None, cfg: ExportConfig) -> list[dict]:
+    if not (cfg.courses or cfg.all_courses or cfg.lectures):
+        if cfg.inputs:
+            return []
+        raise ExportError("请指定要导出的课程（-c/--course <课程名>）、--all-courses，或用 --input <文件/目录> 导出本地 Markdown")
+    if kb is None:
+        raise ExportError("导出课程笔记需要打开本地知识库")
     term = cfg.term or current_term(kb)
     if cfg.lectures:
         marks = ",".join("?" * len(cfg.lectures))
@@ -353,9 +536,6 @@ def _select_courses(kb: KB, cfg: ExportConfig) -> list[dict]:
                 seen.add(c["id"])
                 picked.append(c)
         return picked
-
-    if not cfg.all_courses:
-        raise ExportError("请指定要导出的课程（-c/--course <课程名>），或传入 --all-courses 导出全部有笔记的课程")
 
     where = "WHERE term=?" if term else ""
     params = [term] if term else []
@@ -429,6 +609,8 @@ _CAMPUS_ANY_LINK_RE = re.compile(
 _FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\((file://[^)\s]+)\)")
 _MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _WIKI_IMG_RE = re.compile(r"!\[\[([^\]|]+?\.(?:webp|png|jpe?g|gif|svg|bmp))(?:\|([^\]]*))?\]\]", re.I)
+_WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#([^\]|]*))?(?:\|([^\]]+))?\]\]")
+_WIKI_WIDTH_RE = re.compile(r"^\d+(?:x\d+)?$", re.I)
 _AI_TIP_START_RE = re.compile(r"^>[ \t]*\[!(?:tip|hint)\][+-]?(?:[ \t]+.*)?$", re.I)
 _ATTACH_FRAME_RE = re.compile(r"attachments/([^/]+)/(F\d+)\.[A-Za-z0-9]+$")
 
@@ -439,7 +621,9 @@ class AssetRecord:
     src: Path
     rel_dest: str  # relative path under export root, e.g. "assets/2026-12-09_.../F005.webp"
     mime: str
-    data: bytes | None = None  # processed bytes cache
+    data: bytes | None = None  # processed bytes cache for dir/zip/html
+    pdf_rel_dest: str | None = None  # relative path under pdf_asset_dir (e.g. .jpg for native DCTDecode)
+    pdf_data: bytes | None = None  # processed bytes cache for PDF rendering
 
 
 def _strip_ai_tip_callouts(md_text: str) -> str:
@@ -477,13 +661,43 @@ def _strip_ai_tip_callouts(md_text: str) -> str:
     return "\n".join(out)
 
 
-def _resolve_local_image(kb: KB, note: dict, raw_target: str, vault_root: Path | None) -> Path | None:
+def _resolve_local_image(
+    kb: KB | None,
+    note: dict,
+    raw_target: str,
+    vault_root: Path | None,
+    source_file_index: dict[str, Path] | None = None,
+) -> Path | None:
     decoded = urllib.parse.unquote(raw_target.strip())
     if decoded.startswith("file://"):
         u = urllib.parse.urlparse(decoded)
         p = Path(urllib.parse.unquote(u.path))
         if p.is_file():
             return p
+
+    # 0. Relative to standalone --input / material Markdown file & root directory
+    src_file = note.get("_source_file")
+    src_root = note.get("_source_root")
+    if isinstance(src_file, Path):
+        cand = (src_file.parent / decoded).resolve()
+        if cand.is_file():
+            return cand
+        for sub in ("attachments", "assets"):
+            cand_sub = (src_file.parent / sub / Path(decoded).name).resolve()
+            if cand_sub.is_file():
+                return cand_sub
+    if isinstance(src_root, Path):
+        cand = (src_root / decoded).resolve()
+        if cand.is_file():
+            return cand
+        for sub in ("attachments", "assets"):
+            cand_sub = (src_root / sub / Path(decoded).name).resolve()
+            if cand_sub.is_file():
+                return cand_sub
+    if source_file_index:
+        hit = source_file_index.get(Path(decoded).name.lower())
+        if hit is not None and hit.is_file():
+            return hit
 
     # 1. Relative to note's vault file
     if vault_root and note.get("vault_path"):
@@ -496,28 +710,80 @@ def _resolve_local_image(kb: KB, note: dict, raw_target: str, vault_root: Path |
             return cand2
 
     # 2. Direct KB lecture frames fallback (attachments/<lecture_id>/<fid>.webp)
-    m = _ATTACH_FRAME_RE.search(decoded.replace("\\", "/"))
-    if m:
-        lid, fid = m.group(1), m.group(2)
-        lec = kb.q1("SELECT dir FROM lectures WHERE id=?", lid)
-        if lec and lec["dir"]:
-            for ext in (".webp", ".png", ".jpg", ".jpeg"):
-                cand = kb.abs(lec["dir"]) / "frames" / f"{fid}{ext}"
-                if cand.is_file():
-                    return cand
+    if kb is not None:
+        m = _ATTACH_FRAME_RE.search(decoded.replace("\\", "/"))
+        if m:
+            lid, fid = m.group(1), m.group(2)
+            lec = kb.q1("SELECT dir FROM lectures WHERE id=?", lid)
+            if lec and lec["dir"]:
+                for ext in (".webp", ".png", ".jpg", ".jpeg"):
+                    cand = kb.abs(lec["dir"]) / "frames" / f"{fid}{ext}"
+                    if cand.is_file():
+                        return cand
 
-    # 3. Current note's own lecture dir
-    if note.get("lec_dir"):
-        name = Path(decoded).name
-        cand = kb.abs(note["lec_dir"]) / "frames" / name
-        if cand.is_file():
-            return cand
+        # 3. Current note's own lecture dir
+        if note.get("lec_dir"):
+            name = Path(decoded).name
+            cand = kb.abs(note["lec_dir"]) / "frames" / name
+            if cand.is_file():
+                return cand
 
     # 4. Direct filesystem path
     p = Path(decoded)
     if p.is_file():
         return p
     return None
+
+
+_MIME_MAP = {
+    "webp": "image/webp",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "svg": "image/svg+xml",
+    "bmp": "image/bmp",
+}
+
+
+def _encode_pil_image(im: Image.Image, target_fmt: str, quality: int) -> bytes:
+    buf = io.BytesIO()
+    if target_fmt == "jpg":
+        if im.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            im_rgba = im.convert("RGBA")
+            bg.paste(im_rgba, mask=im_rgba.split()[-1])
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        im.save(buf, format="JPEG", quality=quality, optimize=True)
+    elif target_fmt == "png":
+        im.save(buf, format="PNG", optimize=True)
+    elif target_fmt == "webp":
+        im.save(buf, format="WEBP", quality=quality, method=4)
+    else:
+        im.save(buf, format=im.format or "PNG")
+    return buf.getvalue()
+
+
+def _image_has_transparency(im: Image.Image) -> bool:
+    if im.mode in ("RGBA", "LA"):
+        alpha = im.getchannel("A")
+        lo, _hi = alpha.getextrema()
+        return lo < 255
+    if im.mode == "P" and "transparency" in im.info:
+        rgba = im.convert("RGBA")
+        lo, _hi = rgba.getchannel("A").getextrema()
+        return lo < 255
+    return False
+
+
+def _effective_pdf_max_width(cfg: ExportConfig) -> int:
+    if cfg.pdf_image_max_width is not None:
+        return cfg.pdf_image_max_width
+    if cfg.pdf_image_format == "auto":
+        return min(cfg.image_max_width, _PDF_AUTO_MAX_WIDTH) if cfg.image_max_width > 0 else _PDF_AUTO_MAX_WIDTH
+    return cfg.image_max_width
 
 
 def _process_image_bytes(src: Path, cfg: ExportConfig) -> tuple[bytes, str, str]:
@@ -527,22 +793,13 @@ def _process_image_bytes(src: Path, cfg: ExportConfig) -> tuple[bytes, str, str]
     if target_fmt == "jpeg":
         target_fmt = "jpg"
 
-    mime_map = {
-        "webp": "image/webp",
-        "png": "image/png",
-        "jpg": "image/jpeg",
-        "gif": "image/gif",
-        "svg": "image/svg+xml",
-        "bmp": "image/bmp",
-    }
-
-    # Fast path: keep original SVG/GIF or untouched image without re-encoding
+    # Fast path: keep original SVG or untouched image without re-encoding
     if orig_ext == "svg":
         return src.read_bytes(), "svg", "image/svg+xml"
 
     needs_reencode = (cfg.image_format != "keep" and target_fmt != orig_ext) or cfg.image_max_width > 0
     if not needs_reencode:
-        return src.read_bytes(), orig_ext, mime_map.get(orig_ext, "application/octet-stream")
+        return src.read_bytes(), orig_ext, _MIME_MAP.get(orig_ext, "application/octet-stream")
 
     with Image.open(src) as im:
         changed = cfg.image_format != "keep" and target_fmt != orig_ext
@@ -553,25 +810,90 @@ def _process_image_bytes(src: Path, cfg: ExportConfig) -> tuple[bytes, str, str]
             changed = True
 
         if not changed:
-            return src.read_bytes(), orig_ext, mime_map.get(orig_ext, "application/octet-stream")
+            return src.read_bytes(), orig_ext, _MIME_MAP.get(orig_ext, "application/octet-stream")
 
-        buf = io.BytesIO()
-        if target_fmt == "jpg":
-            if im.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGB", im.size, (255, 255, 255))
-                im_rgba = im.convert("RGBA")
-                bg.paste(im_rgba, mask=im_rgba.split()[-1])
-                im = bg
-            elif im.mode != "RGB":
-                im = im.convert("RGB")
-            im.save(buf, format="JPEG", quality=cfg.image_quality, optimize=True)
-        elif target_fmt == "png":
-            im.save(buf, format="PNG", optimize=True)
-        elif target_fmt == "webp":
-            im.save(buf, format="WEBP", quality=cfg.image_quality, method=4)
-        else:
-            im.save(buf, format=im.format or "PNG")
-        return buf.getvalue(), target_fmt, mime_map.get(target_fmt, "image/png")
+        data = _encode_pil_image(im, target_fmt, cfg.image_quality)
+        return data, target_fmt, _MIME_MAP.get(target_fmt, "image/png")
+
+
+def _process_pdf_image_bytes(
+    src: Path,
+    cfg: ExportConfig,
+    fallback_rec: AssetRecord | None = None,
+) -> tuple[bytes, str, str]:
+    """Stage image bytes optimized for Chromium PDF embedding.
+
+    PDF 1.7 does not natively embed WebP, so Chromium expands ``.webp`` into huge
+    Flate bitmaps. In ``auto`` mode (default), ``.webp`` and large opaque ``.png``
+    / ``.bmp`` images are transcoded to optimized ``.jpg`` so Chromium embeds
+    compact native ``/DCTDecode`` streams while leaving ``markdown/`` and ``zip``
+    untouched.
+    """
+    orig_ext = src.suffix.lower().lstrip(".") or "png"
+    if orig_ext == "jpeg":
+        orig_ext = "jpg"
+    if orig_ext == "svg":
+        return src.read_bytes(), "svg", "image/svg+xml"
+
+    eff_max_width = _effective_pdf_max_width(cfg)
+    mode = cfg.pdf_image_format
+
+    if mode == "keep":
+        if cfg.pdf_image_max_width is None and fallback_rec is not None and fallback_rec.data is not None:
+            ext = Path(fallback_rec.rel_dest).suffix.lower().lstrip(".") or orig_ext
+            return fallback_rec.data, ext, fallback_rec.mime
+        target_fmt = orig_ext if cfg.image_format == "keep" else cfg.image_format
+        if target_fmt == "jpeg":
+            target_fmt = "jpg"
+        with Image.open(src) as im:
+            changed = cfg.image_format != "keep" and target_fmt != orig_ext
+            if eff_max_width > 0 and im.width > eff_max_width:
+                ratio = eff_max_width / float(im.width)
+                im = im.resize((eff_max_width, max(1, int(round(im.height * ratio)))), Image.Resampling.LANCZOS)
+                changed = True
+            if not changed:
+                return src.read_bytes(), orig_ext, _MIME_MAP.get(orig_ext, "application/octet-stream")
+            return _encode_pil_image(im, target_fmt, cfg.image_quality), target_fmt, _MIME_MAP.get(target_fmt, "image/png")
+
+    if mode in ("jpg", "png"):
+        with Image.open(src) as im:
+            resized = False
+            if eff_max_width > 0 and im.width > eff_max_width:
+                ratio = eff_max_width / float(im.width)
+                im = im.resize((eff_max_width, max(1, int(round(im.height * ratio)))), Image.Resampling.LANCZOS)
+                resized = True
+            if not resized and orig_ext == mode:
+                return src.read_bytes(), mode, _MIME_MAP[mode]
+            return _encode_pil_image(im, mode, cfg.image_quality), mode, _MIME_MAP[mode]
+
+    # mode == "auto"
+    raw_bytes = src.read_bytes()
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        resized = False
+        if eff_max_width > 0 and im.width > eff_max_width:
+            ratio = eff_max_width / float(im.width)
+            im = im.resize((eff_max_width, max(1, int(round(im.height * ratio)))), Image.Resampling.LANCZOS)
+            resized = True
+
+        if orig_ext == "jpg":
+            if not resized:
+                return raw_bytes, "jpg", "image/jpeg"
+            return _encode_pil_image(im, "jpg", cfg.image_quality), "jpg", "image/jpeg"
+
+        if orig_ext == "webp":
+            return _encode_pil_image(im, "jpg", cfg.image_quality), "jpg", "image/jpeg"
+
+        # png / bmp / gif
+        has_alpha = _image_has_transparency(im)
+        if not has_alpha and (orig_ext == "bmp" or len(raw_bytes) >= _PDF_AUTO_PNG_THRESHOLD or resized):
+            jpg_bytes = _encode_pil_image(im, "jpg", cfg.image_quality)
+            if orig_ext == "png" and not resized and len(jpg_bytes) >= len(raw_bytes):
+                return raw_bytes, "png", "image/png"
+            return jpg_bytes, "jpg", "image/jpeg"
+
+        if resized:
+            return _encode_pil_image(im, "png", cfg.image_quality), "png", "image/png"
+        return raw_bytes, orig_ext, _MIME_MAP.get(orig_ext, "image/png")
 
 
 def _url_encode_rel(rel: str) -> str:
@@ -591,8 +913,18 @@ def _file_uri_to_path(uri: str) -> tuple[Path | None, str]:
     return (p if p.is_file() else None), anchor
 
 
+def _wikilink_to_text(m: re.Match[str]) -> str:
+    target = m.group(1).strip()
+    heading = (m.group(2) or "").strip()
+    alias = (m.group(3) or "").strip()
+    if alias:
+        return alias
+    base = Path(target).name if "/" in target else target
+    return f"{base} · {heading}" if heading else base
+
+
 def _transform_note_markdown(
-    kb: KB,
+    kb: KB | None,
     note: dict,
     raw_text: str,
     cfg: ExportConfig,
@@ -604,6 +936,8 @@ def _transform_note_markdown(
     for_html_or_pdf: bool = False,
     html_embed_images: bool = False,
     pdf_asset_dir: Path | None = None,
+    skip_image_encode: bool = False,
+    source_file_index: dict[str, Path] | None = None,
 ) -> str:
     """Transform a single note according to ``cfg`` and collect referenced assets."""
     fm_block = ""
@@ -668,7 +1002,7 @@ def _transform_note_markdown(
         if re.match(r"^(?:https?|data):", target, re.I):
             return f"![{alt}]({target})"
 
-        src = _resolve_local_image(kb, note, target, vault_root)
+        src = _resolve_local_image(kb, note, target, vault_root, source_file_index)
         if src is None:
             warnings.append(f"笔记 {note['id']} 引用的图片未找到：{target}")
             return f"*[缺失图片：{alt or target}]*"
@@ -676,14 +1010,16 @@ def _transform_note_markdown(
         key = str(src.resolve())
         rec = assets.get(key)
         if rec is None:
-            if cfg.dry_run:
+            if cfg.dry_run or skip_image_encode:
                 orig_ext = src.suffix.lower().lstrip(".") or "png"
                 ext = orig_ext if cfg.image_format == "keep" else cfg.image_format
-                mime = f"image/{'jpeg' if ext == 'jpg' else ext}"
+                if ext == "jpeg":
+                    ext = "jpg"
+                mime = _MIME_MAP.get(ext, f"image/{ext}")
                 data = None
             else:
                 data, ext, mime = _process_image_bytes(src, cfg)
-            lec_part = safe_name(note.get("lecture_id") or note["id"], 60)
+            lec_part = safe_name(note.get("lecture_id") or note.get("_export_stem") or note["id"], 60)
             stem = safe_name(src.stem, 50)
             rel_dest = f"assets/{lec_part}/{stem}.{ext}"
             # Avoid rare filename collisions from different source paths
@@ -700,26 +1036,51 @@ def _transform_note_markdown(
 
         if for_html_or_pdf:
             if html_embed_images:
+                if rec.data is None:
+                    rec.data, _ext, rec.mime = _process_image_bytes(src, cfg)
                 b64 = base64.b64encode(rec.data or b"").decode("ascii")
                 return f"![{alt}](data:{rec.mime};base64,{b64})"
             if pdf_asset_dir is not None:
-                dest_p = pdf_asset_dir / rec.rel_dest
+                if rec.pdf_data is None or rec.pdf_rel_dest is None:
+                    pdf_bytes, pdf_ext, _pdf_mime = _process_pdf_image_bytes(src, cfg, rec)
+                    base_p = Path(rec.rel_dest)
+                    cand_rel = (base_p.parent / f"{base_p.stem}.{pdf_ext}").as_posix()
+                    existing_pdf_rels = {a.pdf_rel_dest for a in assets.values() if a.pdf_rel_dest}
+                    n_dup = 2
+                    while cand_rel in existing_pdf_rels:
+                        cand_rel = (base_p.parent / f"{base_p.stem}_{n_dup}.{pdf_ext}").as_posix()
+                        n_dup += 1
+                    rec.pdf_rel_dest = cand_rel
+                    rec.pdf_data = pdf_bytes
+                dest_p = pdf_asset_dir / rec.pdf_rel_dest
                 if not dest_p.is_file():
                     dest_p.parent.mkdir(parents=True, exist_ok=True)
-                    dest_p.write_bytes(rec.data or b"")
-                return f"![{alt}]({_url_encode_rel(rec.rel_dest)})"
+                    dest_p.write_bytes(rec.pdf_data or b"")
+                return f"![{alt}]({_url_encode_rel(rec.pdf_rel_dest)})"
 
         if cfg.images == "embed":
+            if rec.data is None:
+                rec.data, _ext, rec.mime = _process_image_bytes(src, cfg)
             b64 = base64.b64encode(rec.data or b"").decode("ascii")
             return f"![{alt}](data:{rec.mime};base64,{b64})"
 
         return f"![{alt}]({_url_encode_rel(rec.rel_dest)})"
 
+    def _handle_wiki_img(m: re.Match[str]) -> str:
+        target = m.group(1).strip()
+        raw_alt = (m.group(2) or "").strip()
+        if not raw_alt or _WIKI_WIDTH_RE.match(raw_alt):
+            alt = Path(target).stem
+        else:
+            alt = raw_alt
+        return _handle_image(alt, target)
+
     protected = _MD_IMG_RE.sub(lambda m: _handle_image(m.group(1).strip(), m.group(2).strip()), protected)
-    protected = _WIKI_IMG_RE.sub(
-        lambda m: _handle_image((m.group(2) or Path(m.group(1)).stem).strip(), m.group(1).strip()),
-        protected,
-    )
+    protected = _WIKI_IMG_RE.sub(_handle_wiki_img, protected)
+
+    # 4. Non-image Obsidian wikilinks [[target|alias]] -> clean display text in HTML/PDF
+    if for_html_or_pdf:
+        protected = _WIKILINK_RE.sub(_wikilink_to_text, protected)
 
     for idx in range(len(code_stash) - 1, -1, -1):
         protected = protected.replace(f"\x00LWEXP_CODE_{idx}\x00", code_stash[idx])
@@ -824,10 +1185,14 @@ def _kind_label(kind: str) -> str:
         "cards": "知识卡片",
         "explain": "讲解",
         "guide": "导读",
+        "material": "课程资料",
+        "document": "文档",
     }.get(kind, kind)
 
 
 def _note_filename(idx: int, note: dict) -> str:
+    if note.get("_export_stem"):
+        return f"{note['_export_stem']}.md"
     title = safe_name(note.get("title") or note["id"], 48)
     if note["kind"] == "lecture" and note.get("lec_date"):
         wk = f"第{note['lec_week']}周" if note.get("lec_week") else ""
@@ -837,6 +1202,8 @@ def _note_filename(idx: int, note: dict) -> str:
 
 
 def _note_eyebrow(note: dict) -> str:
+    if "_eyebrow" in note:
+        return str(note["_eyebrow"] or "")
     if note["kind"] == "lecture":
         parts = []
         if note.get("lec_date"):
@@ -857,7 +1224,8 @@ def _build_readme_md(
     has_merged_md: bool,
     merged_md_name: str,
 ) -> str:
-    title = cfg.title or f"{course['name']} · 课堂笔记合集"
+    default_title = course["name"] if course.get("_is_input") else f"{course['name']} · 课堂笔记合集"
+    title = cfg.title or default_title
     lines = [f"# {title}", ""]
     meta_bits = []
     if course.get("term"):
@@ -885,7 +1253,7 @@ def _build_readme_md(
     if bundled_materials:
         lines.append("## 附带课程资料")
         lines.append("")
-        for mname in sorted(bundled_materials):
+        for mname in sorted(bundled_materials, key=_natural_sort_key):
             lines.append(f"- [{mname}]({_url_encode_rel('materials/' + mname)})")
         lines.append("")
 
@@ -933,7 +1301,9 @@ def _build_render_options(
     *,
     is_single_lecture: bool = False,
     single_title: str | None = None,
+    right_header: str | None = None,
 ) -> RenderOptions:
+    is_input = bool(course.get("_is_input"))
     dates = [n["lec_date"] for n in notes_list if n.get("lec_date")]
     weeks = sorted({int(n["lec_week"]) for n in notes_list if n.get("lec_week") is not None})
     meta_items: list[tuple[str, str]] = []
@@ -947,11 +1317,17 @@ def _build_render_options(
     if dates:
         d_str = dates[0] if dates[0] == dates[-1] else f"{dates[0]} 至 {dates[-1]}"
         meta_items.append(("日期跨度", d_str))
-    meta_items.append(("笔记数量", f"{len(notes_list)} 篇"))
+    meta_items.append(("文档数量" if is_input else "笔记数量", f"{len(notes_list)} 篇"))
     meta_items.append(("导出日期", datetime.now().strftime("%Y-%m-%d")))
 
-    doc_title = single_title or cfg.title or f"{course['name']} 课堂笔记"
-    subtitle = f"{course['name']} · 课堂笔记整理" if single_title else "西农课堂实录与课程资料整理"
+    if is_input:
+        doc_title = single_title or cfg.title or course["name"]
+        subtitle = course["name"] if single_title else "Markdown 文档整理"
+        term_hdr = right_header if right_header is not None else (course["name"] if (single_title and len(notes_list) > 1) else "")
+    else:
+        doc_title = single_title or cfg.title or f"{course['name']} 课堂笔记"
+        subtitle = f"{course['name']} · 课堂笔记整理" if single_title else "西农课堂实录与课程资料整理"
+        term_hdr = right_header if right_header is not None else (course.get("term") or "")
 
     # For PDF, expand folded callouts by default unless the user explicitly opted out
     return RenderOptions(
@@ -971,38 +1347,48 @@ def _build_render_options(
         subtitle=subtitle,
         author=cfg.author or "",
         course_name=course["name"],
-        term=course.get("term") or "",
+        term=term_hdr,
         meta_items=meta_items,
         browser=cfg.browser,
     )
 
 
 def export_courses(
-    kb: KB,
+    kb: KB | None,
     cfg: ExportConfig,
     *,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run course export according to ``cfg`` and return a JSON-serializable report."""
+    """Run course or standalone Markdown export according to ``cfg`` and return a JSON-serializable report."""
     validate_config(cfg)
     log = progress or (lambda _m: None)
     courses = _select_courses(kb, cfg)
-    if not courses:
-        raise ExportError("没有找到可导出的课程或已保存笔记")
+    input_targets = _collect_input_targets(cfg) if cfg.inputs else []
+    targets = [*courses, *input_targets]
+    if not targets:
+        raise ExportError("没有找到可导出的课程或 Markdown 文件")
 
-    try:
-        vault_root: Path | None = notes_root()
-    except NoteError:
-        vault_root = None
+    vault_root: Path | None = None
+    if courses:
+        try:
+            vault_root = notes_root()
+        except NoteError:
+            vault_root = None
 
     # Determine base output location & whether -o is an explicit single file path
-    multi_course = len(courses) > 1
+    multi_course = len(targets) > 1
     explicit_file_target: Path | None = None
     if cfg.output is not None and not multi_course and len(cfg.formats) == 1:
         fmt0 = cfg.formats[0]
         suf = cfg.output.suffix.lower()
+        t0 = targets[0]
+        single_input_pdf = (
+            bool(t0.get("_is_input"))
+            and len(t0.get("_raw_notes") or []) == 1
+            and cfg.pdf_mode == "per-lecture"
+        )
         if (fmt0 == "zip" and suf == ".zip") or (fmt0 == "html" and suf == ".html") or (
-            fmt0 == "pdf" and cfg.pdf_mode == "merged" and suf == ".pdf"
+            fmt0 == "pdf" and suf == ".pdf" and not cfg.materials_pdf and (cfg.pdf_mode == "merged" or single_input_pdf)
         ):
             explicit_file_target = cfg.output.expanduser().resolve()
 
@@ -1011,43 +1397,50 @@ def export_courses(
     elif cfg.output is not None:
         base_out = cfg.output.expanduser().resolve()
     else:
-        default_name = f"{safe_name(courses[0]['name'], 40)}-导出" if not multi_course else "lw-export"
+        default_name = f"{safe_name(targets[0]['name'], 40)}-导出" if not multi_course else "lw-export"
         base_out = (Path.cwd() / default_name).resolve()
 
     course_reports: list[CourseExportReport] = []
     all_warnings: list[str] = []
+    need_md_image_bytes = ("dir" in cfg.formats) or ("zip" in cfg.formats) or ("html" in cfg.formats)
 
-    for c in courses:
-        notes_list = _select_course_notes(kb, c, cfg)
-        if not notes_list:
-            msg = f"课程《{c['name']}》在当前筛选条件下没有已保存的笔记，已跳过"
-            all_warnings.append(msg)
-            continue
+    for c in targets:
+        is_input = bool(c.get("_is_input"))
+        source_file_index: dict[str, Path] | None = c.get("_image_index") if is_input else None
 
-        # Sync latest user edits from Obsidian vault if available
-        if cfg.sync_vault and vault_root is not None:
-            for n in notes_list:
-                try:
-                    sync_in(kb, n)
-                    fresh = kb.q1("SELECT current_version FROM notes WHERE id=?", n["id"])
-                    if fresh:
-                        n["current_version"] = fresh["current_version"]
-                except NoteError:
-                    pass
+        if is_input:
+            raw_notes: list[tuple[dict, str]] = list(c["_raw_notes"])
+            notes_list = [n for n, _txt in raw_notes]
+        else:
+            assert kb is not None
+            notes_list = _select_course_notes(kb, c, cfg)
+            if not notes_list:
+                msg = f"课程《{c['name']}》在当前筛选条件下没有已保存的笔记，已跳过"
+                all_warnings.append(msg)
+                continue
+
+            # Sync latest user edits from Obsidian vault if available
+            if cfg.sync_vault and vault_root is not None:
+                for n in notes_list:
+                    try:
+                        sync_in(kb, n)
+                        fresh = kb.q1("SELECT current_version FROM notes WHERE id=?", n["id"])
+                        if fresh:
+                            n["current_version"] = fresh["current_version"]
+                    except NoteError:
+                        pass
+
+            raw_notes = [(n, version_text(kb, n["id"], n["current_version"])) for n in notes_list]
 
         if not cfg.dry_run:
-            log(f"准备导出《{c['name']}》（{len(notes_list)} 篇笔记）…")
-
-        # Collect raw texts
-        raw_notes: list[tuple[dict, str]] = []
-        for n in notes_list:
-            raw_notes.append((n, version_text(kb, n["id"], n["current_version"])))
+            unit_label = "篇文档" if is_input else "篇笔记"
+            log(f"准备导出《{c['name']}》（{len(notes_list)} {unit_label}）…")
 
         assets: dict[str, AssetRecord] = {}
         bundled_materials: dict[str, Path] = {}
         c_warnings: list[str] = []
 
-        if cfg.include_materials:
+        if not is_input and kb is not None and cfg.include_materials:
             for m in _course_materials(kb, c["id"]):
                 mp = kb.abs(m["path"])
                 if mp.is_file():
@@ -1055,7 +1448,7 @@ def export_courses(
 
         # Transform notes for Markdown (also populates assets & bundled_materials for dry-run / dir / zip)
         md_entries: list[tuple[str, str, str, str, dict]] = []  # (fname, title, eyebrow, md_text, note)
-        if cfg.include_guide:
+        if cfg.include_guide and not is_input and kb is not None:
             guide_md = _build_course_guide_md(kb, c, notes_list, cfg)
             md_entries.append(("00-课程导读.md", f"{c['name']} · 课程导读", "课程导读", guide_md, {"id": "guide", "kind": "guide"}))
 
@@ -1070,11 +1463,21 @@ def export_courses(
                 bundled_materials,
                 c_warnings,
                 for_html_or_pdf=False,
+                skip_image_encode=not need_md_image_bytes,
+                source_file_index=source_file_index,
             )
             fname = _note_filename(idx, n)
             ntitle = n.get("title") or n["id"]
             eyebrow = _note_eyebrow(n)
             md_entries.append((fname, ntitle, eyebrow, transformed, n))
+
+        # Materials candidate set for --materials-pdf (includes all course materials even if --materials wasn't passed)
+        pdf_materials: dict[str, Path] = dict(bundled_materials)
+        if cfg.materials_pdf and not is_input and kb is not None and not cfg.include_materials:
+            for m in _course_materials(kb, c["id"]):
+                mp = kb.abs(m["path"])
+                if mp.is_file():
+                    _register_material(pdf_materials, mp)
 
         est_img_bytes = sum(
             (len(a.data) if a.data is not None else (a.src.stat().st_size if a.src.is_file() else 0))
@@ -1087,7 +1490,7 @@ def export_courses(
             term=c.get("term") or "",
             notes=len(notes_list),
             images=len(assets),
-            materials=len(bundled_materials),
+            materials=len(pdf_materials) if cfg.materials_pdf else len(bundled_materials),
             estimated_image_bytes=est_img_bytes,
             warnings=c_warnings,
             note_titles=[n.get("title") or n["id"] for n in notes_list],
@@ -1179,9 +1582,9 @@ def export_courses(
             html_path = explicit_file_target if (explicit_file_target and explicit_file_target.suffix.lower() == ".html") else (course_out_dir / f"{course_stem}.html")
             html_path.parent.mkdir(parents=True, exist_ok=True)
             log(f"生成独立单文件 HTML → {html_path.name}…")
-            html_sections = _build_render_sections(
+            html_sections, _stems = _build_render_sections(
                 kb, c, notes_list, raw_notes, cfg, vault_root, assets, bundled_materials, c_warnings,
-                html_embed_images=True, pdf_asset_dir=None,
+                html_embed_images=True, pdf_asset_dir=None, source_file_index=source_file_index,
             )
             r_opts = _build_render_options(c, notes_list, cfg)
             built = build_html_document(html_sections, r_opts, inline_katex=True)
@@ -1190,57 +1593,32 @@ def export_courses(
                 ExportArtifact(format="html", path=str(html_path), size_bytes=html_path.stat().st_size)
             )
 
-        # ---- 3. PDF (merged / per-lecture / both) ----
+        # ---- 3. PDF (merged / per-lecture / both + optional --materials-pdf) ----
         if "pdf" in cfg.formats:
             with tempfile.TemporaryDirectory(prefix="lw-pdf-assets-") as asset_td:
                 pdf_asset_dir = Path(asset_td)
-                pdf_sections = _build_render_sections(
+                pdf_sections, pdf_stems = _build_render_sections(
                     kb, c, notes_list, raw_notes, cfg, vault_root, assets, bundled_materials, c_warnings,
-                    html_embed_images=False, pdf_asset_dir=pdf_asset_dir,
+                    html_embed_images=False, pdf_asset_dir=pdf_asset_dir, source_file_index=source_file_index,
                 )
                 # For PDF printing, default to expanded callouts unless user explicitly passed --no-expand-callouts
                 pdf_expand = cfg.expand_callouts if cfg.expand_callouts_explicit else True
 
-                if cfg.pdf_mode in ("merged", "both"):
-                    pdf_path = explicit_file_target if (explicit_file_target and explicit_file_target.suffix.lower() == ".pdf") else (course_out_dir / f"{course_stem}.pdf")
-                    log(f"渲染合集 PDF → {pdf_path.name}…")
-                    r_opts = _build_render_options(c, notes_list, cfg)
-                    r_opts.expand_callouts = pdf_expand
-                    built = build_html_document(pdf_sections, r_opts, inline_katex=False)
-                    try:
-                        pdf_res = render_html_to_pdf(
-                            built.html,
-                            pdf_path,
-                            r_opts,
-                            work_dir=pdf_asset_dir,
-                            outline_titles=built.outline_titles,
-                        )
-                    except ExportRenderError as e:
-                        raise ExportError(str(e)) from e
-                    for w in pdf_res.warnings:
-                        if w not in rep.warnings:
-                            rep.warnings.append(w)
-                    rep.artifacts.append(
-                        ExportArtifact(format="pdf", path=str(pdf_res.path), size_bytes=pdf_res.path.stat().st_size, pages=pdf_res.pages)
-                    )
-
-                if cfg.pdf_mode in ("per-lecture", "both"):
-                    sub_pdf_dir = course_out_dir / "pdf" if (len(cfg.formats) > 1 or cfg.pdf_mode == "both") else course_out_dir
-                    sub_pdf_dir.mkdir(parents=True, exist_ok=True)
-                    for idx, sec in enumerate(pdf_sections, 1):
-                        fname = f"{idx:02d}-{safe_name(sec.title, 48)}.pdf"
-                        p_out = sub_pdf_dir / fname
-                        log(f"渲染单篇 PDF ({idx}/{len(pdf_sections)}) → {fname}…")
-                        r_opts = _build_render_options(c, notes_list, cfg, is_single_lecture=True, single_title=sec.title)
+                with PdfBrowserSession(cfg.browser) as browser_sess:
+                    if cfg.pdf_mode in ("merged", "both"):
+                        pdf_path = explicit_file_target if (explicit_file_target and explicit_file_target.suffix.lower() == ".pdf") else (course_out_dir / f"{course_stem}.pdf")
+                        log(f"渲染合集 PDF → {pdf_path.name}…")
+                        r_opts = _build_render_options(c, notes_list, cfg)
                         r_opts.expand_callouts = pdf_expand
-                        built = build_html_document([sec], r_opts, inline_katex=False)
+                        built = build_html_document(pdf_sections, r_opts, inline_katex=False)
                         try:
                             pdf_res = render_html_to_pdf(
                                 built.html,
-                                p_out,
+                                pdf_path,
                                 r_opts,
                                 work_dir=pdf_asset_dir,
                                 outline_titles=built.outline_titles,
+                                browser_session=browser_sess,
                             )
                         except ExportRenderError as e:
                             raise ExportError(str(e)) from e
@@ -1250,6 +1628,117 @@ def export_courses(
                         rep.artifacts.append(
                             ExportArtifact(format="pdf", path=str(pdf_res.path), size_bytes=pdf_res.path.stat().st_size, pages=pdf_res.pages)
                         )
+
+                    if cfg.pdf_mode in ("per-lecture", "both"):
+                        sub_pdf_dir = course_out_dir / "pdf" if (len(cfg.formats) > 1 or cfg.pdf_mode == "both") else course_out_dir
+                        sub_pdf_dir.mkdir(parents=True, exist_ok=True)
+                        for idx, (sec, stem) in enumerate(zip(pdf_sections, pdf_stems), 1):
+                            if explicit_file_target and explicit_file_target.suffix.lower() == ".pdf" and len(pdf_sections) == 1:
+                                p_out = explicit_file_target
+                                fname = p_out.name
+                            else:
+                                fname = f"{stem}.pdf" if stem else f"{idx:02d}-{safe_name(sec.title, 48)}.pdf"
+                                p_out = sub_pdf_dir / fname
+                            log(f"渲染单篇 PDF ({idx}/{len(pdf_sections)}) → {fname}…")
+                            r_opts = _build_render_options(c, notes_list, cfg, is_single_lecture=True, single_title=sec.title)
+                            r_opts.expand_callouts = pdf_expand
+                            built = build_html_document([sec], r_opts, inline_katex=False)
+                            try:
+                                pdf_res = render_html_to_pdf(
+                                    built.html,
+                                    p_out,
+                                    r_opts,
+                                    work_dir=pdf_asset_dir,
+                                    outline_titles=built.outline_titles,
+                                    browser_session=browser_sess,
+                                )
+                            except ExportRenderError as e:
+                                raise ExportError(str(e)) from e
+                            for w in pdf_res.warnings:
+                                if w not in rep.warnings:
+                                    rep.warnings.append(w)
+                            rep.artifacts.append(
+                                ExportArtifact(format="pdf", path=str(pdf_res.path), size_bytes=pdf_res.path.stat().st_size, pages=pdf_res.pages)
+                            )
+
+                    # Optional: convert Markdown course materials to individual PDFs
+                    if cfg.materials_pdf and pdf_materials:
+                        md_mats = [
+                            (mname, msrc)
+                            for mname, msrc in sorted(pdf_materials.items(), key=lambda kv: _natural_sort_key(kv[0]))
+                            if msrc.suffix.lower() in _MARKDOWN_EXTS and msrc.is_file()
+                        ]
+                        if md_mats:
+                            use_nested_pdf = len(cfg.formats) > 1 or cfg.pdf_mode == "both"
+                            mat_pdf_dir = (course_out_dir / "pdf" / "materials") if use_nested_pdf else (course_out_dir / "materials-pdf")
+                            mat_pdf_dir.mkdir(parents=True, exist_ok=True)
+                            for m_idx, (mname, msrc) in enumerate(md_mats, 1):
+                                raw_mat_md = msrc.read_text("utf-8", errors="replace")
+                                mat_stem = Path(mname).stem
+                                mat_title = _extract_markdown_title(raw_mat_md, mat_stem)
+                                mat_note = {
+                                    "id": f"material_{m_idx:02d}_{safe_name(mat_stem, 40)}",
+                                    "kind": "material",
+                                    "title": mat_title,
+                                    "_source_file": msrc,
+                                    "_source_root": msrc.parent,
+                                    "_export_stem": safe_name(mat_stem, 60),
+                                }
+                                mat_md_clean = _transform_note_markdown(
+                                    kb,
+                                    mat_note,
+                                    raw_mat_md,
+                                    cfg,
+                                    vault_root,
+                                    assets,
+                                    bundled_materials,
+                                    c_warnings,
+                                    for_html_or_pdf=True,
+                                    html_embed_images=False,
+                                    pdf_asset_dir=pdf_asset_dir,
+                                )
+                                mat_sec = NoteSection(
+                                    anchor=f"mat-{m_idx:02d}",
+                                    title=mat_title,
+                                    eyebrow=f"课程资料 · {c['name']}",
+                                    markdown=mat_md_clean,
+                                    kind="material",
+                                )
+                                mat_pdf_name = f"{mat_stem}.pdf"
+                                mat_pdf_out = mat_pdf_dir / mat_pdf_name
+                                log(f"渲染资料 PDF ({m_idx}/{len(md_mats)}) → {mat_pdf_name}…")
+                                r_opts = _build_render_options(
+                                    c,
+                                    notes_list,
+                                    cfg,
+                                    is_single_lecture=True,
+                                    single_title=mat_title,
+                                    right_header=f"{c['name']} · 课程资料",
+                                )
+                                r_opts.expand_callouts = pdf_expand
+                                built = build_html_document([mat_sec], r_opts, inline_katex=False)
+                                try:
+                                    pdf_res = render_html_to_pdf(
+                                        built.html,
+                                        mat_pdf_out,
+                                        r_opts,
+                                        work_dir=pdf_asset_dir,
+                                        outline_titles=built.outline_titles,
+                                        browser_session=browser_sess,
+                                    )
+                                except ExportRenderError as e:
+                                    raise ExportError(str(e)) from e
+                                for w in pdf_res.warnings:
+                                    if w not in rep.warnings:
+                                        rep.warnings.append(w)
+                                rep.artifacts.append(
+                                    ExportArtifact(
+                                        format="pdf",
+                                        path=str(pdf_res.path),
+                                        size_bytes=pdf_res.path.stat().st_size,
+                                        pages=pdf_res.pages,
+                                    )
+                                )
 
         course_reports.append(rep)
 
@@ -1272,11 +1761,14 @@ def export_courses(
             "guide": cfg.include_guide,
             "learning": cfg.include_learning,
             "materials": cfg.include_materials,
+            "materials_pdf": cfg.materials_pdf,
             "expand_callouts": cfg.expand_callouts,
             "images": cfg.images,
             "image_format": cfg.image_format,
             "image_max_width": cfg.image_max_width,
             "image_quality": cfg.image_quality,
+            "pdf_image_format": cfg.pdf_image_format,
+            "pdf_image_max_width": _effective_pdf_max_width(cfg),
             "theme": cfg.theme,
             "page_size": cfg.page_size,
             "margin": cfg.margin,
@@ -1310,7 +1802,7 @@ def export_courses(
 
 
 def _build_render_sections(
-    kb: KB,
+    kb: KB | None,
     course: dict,
     notes_list: list[dict],
     raw_notes: list[tuple[dict, str]],
@@ -1322,9 +1814,12 @@ def _build_render_sections(
     *,
     html_embed_images: bool,
     pdf_asset_dir: Path | None,
-) -> list[NoteSection]:
+    source_file_index: dict[str, Path] | None = None,
+) -> tuple[list[NoteSection], list[str]]:
     sections: list[NoteSection] = []
-    if cfg.include_guide:
+    stems: list[str] = []
+    is_input = bool(course.get("_is_input"))
+    if cfg.include_guide and not is_input and kb is not None:
         guide_md = _build_course_guide_md(kb, course, notes_list, cfg)
         sections.append(
             NoteSection(
@@ -1335,6 +1830,7 @@ def _build_render_sections(
                 kind="guide",
             )
         )
+        stems.append("")
     for idx, (n, raw_text) in enumerate(raw_notes, 1):
         md_for_html = _transform_note_markdown(
             kb,
@@ -1348,6 +1844,7 @@ def _build_render_sections(
             for_html_or_pdf=True,
             html_embed_images=html_embed_images,
             pdf_asset_dir=pdf_asset_dir,
+            source_file_index=source_file_index,
         )
         sections.append(
             NoteSection(
@@ -1358,4 +1855,5 @@ def _build_render_sections(
                 kind=n["kind"],
             )
         )
-    return sections
+        stems.append(str(n.get("_export_stem") or ""))
+    return sections, stems

@@ -31,7 +31,7 @@ description: 西农（NWAFU）个人课堂知识与学习助手。把云课堂�
 | “把实验指导书关联到课程，分清课上讲过什么和实验还要做什么” | `lw material add 文件 -c 课程 --role lab_guide` → `lw material suggest` → 用户确认后 `lw material link -l` → 对照学习包写 `--kind topic` 笔记 |
 | “这份笔记换成适合复习的组织方式，保留我自己补充的理解” | `lw note show <课时ID> --draft`（含用户在 Obsidian 的修改，草稿标记）→ 新草稿**原样保留**用户补充的内容 → `lw note save ... --style 复习版` |
 | “把课程资料和笔记同步到 NotebookLM” | `lw nb status` 查看登录态、付费配额（50/300）与差异 → 未登录时 `lw nb login`（自动打开本机浏览器捕获会话）→ 用户同意后 `lw consent grant notebooklm --scopes notes,materials,learning` → `lw nb sync [-c 课程]`（副科排除用 `lw course set <课程> --no-nb`） |
-| “把某门课的笔记和截图导出成可分享的 PDF / ZIP / 独立 HTML” | `lw export -c <课程> [-w 周次] [--preset share\|print\|study\|archive] -f dir,zip,pdf,html -o <路径>`（默认 `share` 预设自动剥离本机 `file://` 与校园网登录链接；可用 `--dry-run` 预览；与写回本地笔记目录的 `lw note export` 区分） |
+| “把某门课的笔记和截图导出成可分享的 PDF / ZIP / 独立 HTML” | `lw export -c <课程> [-w 周次] [--preset share\|print\|study\|archive] [--materials] [--materials-pdf] [-f dir,zip,pdf,html] [--pdf-mode merged\|per-lecture\|both] -o <路径>`；也支持 `lw export --input <文件或目录>` 独立导出本地 Markdown（PDF 默认 `--pdf-image-format auto` 自动转原生 JPEG 压缩体积，默认 `share` 预设剥离 `file://` 与校园网链接，可用 `--dry-run` 预览；与写回本地笔记目录的 `lw note export` 区分） |
 | “检查一下 LectureWeaver 有没有新版本并升级” | `lw update --check` 查看本体与 `nwafu-cas`/`notebooklm-py` 更新 → 用户确认后 `lw update` |
 | “备份整个知识库，换电脑后继续学” | `lw backup create`；新电脑上 `lw backup restore 文件` → `lw init --notes 目录` → `lw auth login --gui` → `lw note export` → `lw learn next` |
 

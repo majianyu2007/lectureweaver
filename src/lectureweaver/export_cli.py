@@ -14,6 +14,7 @@ from .export import (
     MATERIAL_LINK_MODES,
     MATH_MODES,
     PAGE_BREAK_MODES,
+    PDF_IMAGE_FORMATS,
     PDF_MODES,
     PRESETS,
     TIME_LINK_MODES,
@@ -43,6 +44,7 @@ def spec_export(sub: argparse._SubParsersAction) -> None:
     sel = p.add_argument_group("筛选范围")
     sel.add_argument("--course", "-c", action="append", help="课程名/别名/课程号（模糊匹配，可多次指定）")
     sel.add_argument("--all-courses", action="store_true", help="导出当前学期所有已有笔记的课程")
+    sel.add_argument("--input", "-i", action="append", help="独立导出本地 Markdown 文件或目录（可多次指定，无需 -c 课程名）")
     sel.add_argument("--term", help="学期，如 2026-2027-1（默认最新学期）")
     sel.add_argument("--week", "-w", help="教学周，如 14 或 10-14")
     sel.add_argument("--since", help="起始日期（含），如 2026-12-01 或 12-01")
@@ -70,8 +72,8 @@ def spec_export(sub: argparse._SubParsersAction) -> None:
     out_g.add_argument(
         "--pdf-mode",
         choices=list(PDF_MODES),
-        default="merged",
-        help="PDF 组织方式：merged（合集一册，默认）/ per-lecture（逐课分册）/ both（两者都生成）",
+        default=None,
+        help="PDF 组织方式：merged（合集一册，课程默认）/ per-lecture（逐课或逐文件分册，--input 默认）/ both（两者都生成）",
     )
     out_g.add_argument("--merge-md", action="store_true", help="在 dir/zip 中额外生成单文件合集 Markdown")
 
@@ -104,6 +106,7 @@ def spec_export(sub: argparse._SubParsersAction) -> None:
     cnt.add_argument("--guide", action=argparse.BooleanOptionalAction, default=None, help="是否包含课程导读页（00-课程导读）")
     cnt.add_argument("--learning", action=argparse.BooleanOptionalAction, default=None, help="导读页中是否包含个人薄弱点与知识点掌握索引")
     cnt.add_argument("--materials", action=argparse.BooleanOptionalAction, default=None, help="是否附带打包课程关联资料到 materials/")
+    cnt.add_argument("--materials-pdf", action=argparse.BooleanOptionalAction, default=None, help="导出 PDF 时，将 Markdown（.md）课程资料逐份转为独立 PDF（跳过已有 .pdf 等非 Markdown 资料）")
     cnt.add_argument("--expand-callouts", action=argparse.BooleanOptionalAction, default=None, help="是否展开折叠 callout（如 [!question]-）")
 
     # Images
@@ -111,7 +114,19 @@ def spec_export(sub: argparse._SubParsersAction) -> None:
     img.add_argument("--images", choices=list(IMAGE_MODES), default=None, help="图片处理：copy（复制到 assets/）/ embed（内嵌 base64）/ omit（省略）")
     img.add_argument("--image-format", choices=list(IMAGE_FORMATS), default=None, help="图片格式转换：keep（原格式）/ webp / png / jpg")
     img.add_argument("--image-max-width", type=int, default=None, help="图片最大宽度像素（0=保持原图尺寸；默认 1600）")
-    img.add_argument("--image-quality", type=int, default=None, help="webp/jpg 压缩质量（1–100，默认 85）")
+    img.add_argument("--image-quality", type=int, default=None, help="webp/jpg 压缩质量（1–100，默认 80）")
+    img.add_argument(
+        "--pdf-image-format",
+        choices=list(PDF_IMAGE_FORMATS),
+        default=None,
+        help="PDF 图片嵌入格式：auto（默认，将 webp 与大图不透明 png 转为原生 JPEG 减小体积）/ jpg / png / keep（保持原格式）",
+    )
+    img.add_argument(
+        "--pdf-image-max-width",
+        type=int,
+        default=None,
+        help="PDF 图片最大宽度像素（默认 auto 模式下上限 1440；0=保持原图尺寸；不影响 dir/zip）",
+    )
 
     # Typography & PDF/HTML layout
     lay = p.add_argument_group("HTML / PDF 排版与版式")
@@ -149,8 +164,9 @@ def _render_report_text(res: dict[str, Any]) -> str:
     fmts = ", ".join(res["formats"])
     lines.append(f"{prefix}导出预设：{res['preset']} | 格式：{fmts} | 目标：{res['output']}")
     for c in res["courses"]:
+        label = f"{c['course_name']}（{c['term']}）" if c.get("term") else c["course_name"]
         lines.append(
-            f"- {c['course_name']}（{c['term']}）：笔记 {c['notes']} 篇，"
+            f"- {label}：笔记 {c['notes']} 篇，"
             f"引用图片 {c['images']} 张（约 {human_bytes(c['estimated_image_bytes'])}），"
             f"附带资料 {c['materials']} 份"
         )
@@ -238,6 +254,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     overrides: dict[str, Any] = {
         "courses": args.course or [],
         "all_courses": bool(args.all_courses),
+        "inputs": args.input or [],
         "term": args.term,
         "week": args.week,
         "since": args.since,
@@ -257,12 +274,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         "include_guide": args.guide,
         "include_learning": args.learning,
         "include_materials": args.materials,
+        "materials_pdf": args.materials_pdf,
         "expand_callouts": args.expand_callouts,
         "expand_callouts_explicit": args.expand_callouts is not None,
         "images": args.images,
         "image_format": args.image_format,
         "image_max_width": args.image_max_width,
         "image_quality": args.image_quality,
+        "pdf_image_format": args.pdf_image_format,
+        "pdf_image_max_width": args.pdf_image_max_width,
         "theme": args.theme,
         "page_size": args.page_size,
         "margin": args.margin,
@@ -299,7 +319,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         else:
             print(msg, flush=True)
 
-    kb = KB.open()
+    need_kb = bool(cfg.courses or cfg.all_courses or cfg.lectures) or not cfg.inputs
+    kb = KB.open() if need_kb else None
     try:
         if ui is not None and hasattr(ui, "status") and hasattr(ui, "is_interactive") and ui.is_interactive() and not json_mode and not cfg.dry_run:
             with ui.status("正在导出课程笔记…", json_mode=json_mode) as st:
@@ -315,7 +336,8 @@ def cmd_export(args: argparse.Namespace) -> int:
     except ExportError as e:
         raise UserError(str(e)) from e
     finally:
-        kb.close()
+        if kb is not None:
+            kb.close()
 
     if json_mode:
         emit(args, res)

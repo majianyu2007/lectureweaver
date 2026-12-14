@@ -146,13 +146,14 @@ lw update --check               # 检查本体与协议库更新（lw update 执
 
 `lw export` 将任意课程或指定周次的笔记与引用截图导出为对外可分享的便携包（不同于将笔记写回本机 Obsidian 目录的 `lw note export`）：
 
-- **多种格式与预设**：支持目录（`dir`/`md`）、自包含压缩包（`zip`）、单文件离线网页（`html`）与 Chromium 排版 `pdf`（支持合集 `merged` / 逐课 `per-lecture` / `both`，带封面、目录、书签大纲与页码）；内置 `share`（默认，自动剥离 `file://` 本地路径、校园网登录链接、私密 frontmatter 与个人薄弱点）、`print`（A4 学术打印版式）、`study`（附课程导读与薄弱点索引）、`archive`（保留完整元信息并打包资料）四种预设，所有细粒度开关均可覆盖。
-- **离线高保真排版**：内置精简离线 KaTeX 渲染 LaTeX 公式（无需外网 CDN），支持 Obsidian Callout、Pygments 代码高亮、Pillow 图片格式转换/缩放与孤立图片剔除。
+- **多种格式与预设**：支持目录（`dir`/`md`）、自包含压缩包（`zip`）、单文件离线网页（`html`）与 Chromium 排版 `pdf`（支持合集 `merged` / 逐课 `per-lecture` / `both`，带封面、目录、书签大纲与页码）；内置 `share`（默认，自动剥离 `file://` 本地路径、校园网登录链接、私密 frontmatter 与个人薄弱点）、`print`（A4 学术打印版式）、`study`（附课程导读与薄弱点索引）、`archive`（保留完整元信息并打包资料）四种预设，所有细粒度开关均可覆盖；支持 `--materials-pdf` 将 Markdown 课程资料逐份转为独立 PDF（已有 `.pdf` 等资料保持原样），并支持 `--input <文件/目录>` 独立导出任意本地 Markdown 文件或目录（无需 `-c`）。
+- **离线高保真排版与体积优化**：内置精简离线 KaTeX 渲染 LaTeX 公式（无需外网 CDN），支持 Obsidian Callout、Pygments 代码高亮、Pillow 图片格式转换/缩放与孤立图片剔除；PDF 渲染默认 `--pdf-image-format auto`（上限 1440px、质量 80），自动将 `.webp` 与大图不透明 `.png` 转为原生 JPEG `/DCTDecode` 嵌入，大幅压缩 PDF 体积且不影响 `markdown/` 与 `zip` 原图。
 - **终端进度与对齐**：全部 `lw` 命令在交互终端下自动使用 Rich 渲染中文对齐表格、状态卡片与实时进度条（如 `lw nb sync`、`lw process`、`lw sync`、`lw export`）；在管道非 TTY、`NO_COLOR=1` 或 `--no-color` 下自动回退为无转义纯文本，`--json` 始终保持纯 JSON 标准输出。
 
 ```bash
 lw export -c 数据结构 -w 14 -f dir,zip,pdf,html -o ~/Desktop/ds-w14
-lw export -c 概率论 --preset print -f pdf --theme academic --page-size A4
+lw export -c java --materials --materials-pdf --pdf-mode both -f dir,zip,pdf -o ~/Desktop/java-export
+lw export --input ~/Notes/某本书笔记目录 -f pdf -o ~/Desktop/book-pdfs
 lw export -c 概率论 --dry-run --json            # 预览范围与图片体积，不写出文件
 ```
 

@@ -483,3 +483,331 @@ def test_pdf_font_stacks_include_linux_cjk_fallbacks():
     header, footer = ER._header_footer_templates(opts)
     assert "Noto Sans CJK SC" in header
     assert "Noto Sans CJK SC" in footer
+
+
+# ------------------------------------------------------------------ PDF Image Optimization
+def _make_noisy_image(size: tuple[int, int], mode: str = "RGB") -> Image.Image:
+    """Create a deterministic high-entropy image that stays large in PNG/Flate and compresses well as JPEG."""
+    import random
+
+    rng = random.Random(42)
+    w, h = size
+    # Smoothly varying blocks + slight noise so JPEG compresses much better than Flate while PNG stays > 64 KB
+    channels = 4 if mode == "RGBA" else 3
+    raw = bytearray(w * h * channels)
+    idx = 0
+    for y in range(h):
+        for x in range(w):
+            base_r = (x * 255) // max(1, w - 1)
+            base_g = (y * 255) // max(1, h - 1)
+            base_b = ((x + y) * 255) // max(1, w + h - 2)
+            jitter = rng.randint(-12, 12)
+            raw[idx] = max(0, min(255, base_r + jitter))
+            raw[idx + 1] = max(0, min(255, base_g - jitter))
+            raw[idx + 2] = max(0, min(255, base_b + (jitter // 2)))
+            if channels == 4:
+                raw[idx + 3] = 255
+            idx += channels
+    return Image.frombytes(mode, (w, h), bytes(raw))
+
+
+def test_pdf_image_optimization_modes_unit(tmp_path):
+    # 1. Wide WebP (2000x1000) -> auto transcodes to 1440x720 JPEG
+    webp_p = tmp_path / "slide.webp"
+    _make_noisy_image((2000, 1000), "RGBA").save(webp_p, format="WEBP", quality=90)
+
+    cfg_auto = E.make_config("share", courses=["CS301"])
+    assert cfg_auto.pdf_image_format == "auto"
+    assert cfg_auto.image_quality == 80
+    data_auto, ext_auto, mime_auto = E._process_pdf_image_bytes(webp_p, cfg_auto)
+    assert ext_auto == "jpg" and mime_auto == "image/jpeg"
+    with Image.open(io.BytesIO(data_auto)) as im:
+        assert im.format == "JPEG"
+        assert im.size == (1440, 720)
+
+    # 2. Explicit --pdf-image-max-width 0 keeps original resolution while still converting WebP -> JPEG
+    cfg_orig = E.make_config("share", courses=["CS301"], pdf_image_max_width=0)
+    data_orig, ext_orig, _ = E._process_pdf_image_bytes(webp_p, cfg_orig)
+    assert ext_orig == "jpg"
+    with Image.open(io.BytesIO(data_orig)) as im:
+        assert im.size == (2000, 1000)
+
+    # 3. Explicit --pdf-image-format keep leaves WebP untouched
+    cfg_keep = E.make_config("share", courses=["CS301"], pdf_image_format="keep", pdf_image_max_width=0)
+    _, ext_keep, mime_keep = E._process_pdf_image_bytes(webp_p, cfg_keep)
+    assert ext_keep == "webp" and mime_keep == "image/webp"
+
+    # 4. Explicit --pdf-image-format png converts WebP -> PNG
+    cfg_png = E.make_config("share", courses=["CS301"], pdf_image_format="png", pdf_image_max_width=600)
+    data_png, ext_png, mime_png = E._process_pdf_image_bytes(webp_p, cfg_png)
+    assert ext_png == "png" and mime_png == "image/png"
+    with Image.open(io.BytesIO(data_png)) as im:
+        assert im.format == "PNG" and im.size == (600, 300)
+
+    # 5. Large opaque PNG (>64 KB) -> auto transcodes to JPEG; transparent PNG -> stays PNG
+    opaque_png = tmp_path / "opaque.png"
+    _make_noisy_image((900, 600), "RGB").save(opaque_png, format="PNG")
+    assert opaque_png.stat().st_size >= 64 * 1024
+    _, ext_op, _ = E._process_pdf_image_bytes(opaque_png, cfg_auto)
+    assert ext_op == "jpg"
+
+    alpha_png = tmp_path / "alpha.png"
+    im_a = Image.new("RGBA", (400, 300), (20, 120, 220, 128))
+    im_a.save(alpha_png, format="PNG")
+    _, ext_al, _ = E._process_pdf_image_bytes(alpha_png, cfg_auto)
+    assert ext_al == "png"
+
+    with pytest.raises(E.ExportError):
+        E.make_config("share", courses=["CS301"], pdf_image_format="bmp")
+    with pytest.raises(E.ExportError):
+        E.make_config("share", courses=["CS301"], pdf_image_max_width=-1)
+
+
+@pytest.mark.skipif(not _browser_available(), reason="No Chrome/Edge/Chromium available for PDF test")
+def test_real_pdf_auto_dctdecode_and_smaller_size(kb, tmp_path):
+    from pypdf import PdfReader
+
+    cid = make_course(kb, name="图像处理测试", code="IMG101")
+    lid = make_lecture(kb, cid, lid="2026-12-10_IMG101_p1-2", date="2026-12-10")
+    fdir = kb.abs(kb.q1("SELECT dir FROM lectures WHERE id=?", lid)["dir"]) / "frames"
+    fdir.mkdir(parents=True, exist_ok=True)
+    # Detailed 1600x900 WebP screenshot where Flate bitmap blows up vs native JPEG DCTDecode
+    _make_noisy_image((1600, 900), "RGB").save(fdir / "F001.webp", format="WEBP", quality=85)
+    (fdir.parent / "frames.json").write_text(
+        json.dumps({"frames": [{"id": "F001", "clock": "08:10:00", "stream": "vga", "file": "frames/F001.webp", "ocr": "图"}]}),
+        "utf-8",
+    )
+    n = N.get_or_create(kb, "lecture", lid)
+    N.save(kb, n, "# 截图压缩测试\n\n{f F001}\n", {"model": "test"})
+
+    out_auto = tmp_path / "out_auto"
+    cfg_auto = E.make_config("share", courses=["IMG101"], formats=["dir", "pdf"], output=out_auto)
+    E.export_courses(kb, cfg_auto)
+    pdf_auto = out_auto / "图像处理测试.pdf"
+    assert pdf_auto.is_file()
+    # Markdown/dir assets stay untouched as .webp!
+    assert list((out_auto / "markdown" / "assets").rglob("*.webp"))
+
+    out_keep = tmp_path / "out_keep"
+    cfg_keep = E.make_config("share", courses=["IMG101"], formats=["pdf"], output=out_keep, pdf_image_format="keep")
+    E.export_courses(kb, cfg_keep)
+    pdf_keep = out_keep / "图像处理测试.pdf"
+    assert pdf_keep.is_file()
+
+    # Auto PDF must embed native /DCTDecode JPEG and be dramatically smaller than WebP->Flate keep PDF
+    reader = PdfReader(str(pdf_auto))
+    filters = []
+    for pg in reader.pages:
+        xobj = (pg.get("/Resources") or {}).get("/XObject") or {}
+        if hasattr(xobj, "get_object"):
+            xobj = xobj.get_object()
+        for obj in xobj.values():
+            im_obj = obj.get_object()
+            if im_obj.get("/Subtype") == "/Image":
+                filters.append(str(im_obj.get("/Filter")))
+    assert any("DCTDecode" in f for f in filters), f"Expected /DCTDecode in PDF images, got {filters}"
+    assert pdf_auto.stat().st_size < pdf_keep.stat().st_size * 0.5
+
+
+# ------------------------------------------------------------------ --materials-pdf
+@pytest.mark.skipif(not _browser_available(), reason="No Chrome/Edge/Chromium available for PDF test")
+def test_materials_pdf_converts_md_and_skips_non_md(kb, tmp_path):
+    from pypdf import PdfReader
+
+    cid, _, _ = _seed_rich_course(kb, tmp_path)
+
+    # Seed two Markdown materials alongside the existing PDF material (第8章讲义.pdf)
+    m1_rel = "materials/m_md001/第1章思维导图.md"
+    m1_abs = kb.abs(m1_rel)
+    m1_abs.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 300), (40, 100, 180)).save(m1_abs.parent / "mind.webp", format="WEBP")
+    m1_abs.write_text(
+        "# 第1章 思维导图\n\n核心公式：$E(X) = \\sum x_i p_i$。\n\n![导图](mind.webp)\n",
+        "utf-8",
+    )
+    kb.x(
+        "INSERT INTO materials(id,sha256,filename,kind,title,path,text_path,units,imported_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        "m_md001", "md001", "第1章思维导图.md", "md", "第1章思维导图", m1_rel, m1_rel, 1, 1,
+    )
+    kb.x("INSERT INTO material_links(material_id,target_type,target_id,role) VALUES(?,?,?,?)", "m_md001", "course", cid, "slides")
+
+    m2_rel = "materials/m_md002/第2章示例源码.md"
+    m2_abs = kb.abs(m2_rel)
+    m2_abs.parent.mkdir(parents=True, exist_ok=True)
+    m2_abs.write_text("# 第2章 示例源码\n\n```java\npublic class Demo { public static void main(String[] a) {} }\n```\n", "utf-8")
+    kb.x(
+        "INSERT INTO materials(id,sha256,filename,kind,title,path,text_path,units,imported_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        "m_md002", "md002", "第2章示例源码.md", "md", "第2章示例源码", m2_rel, m2_rel, 1, 2,
+    )
+    kb.x("INSERT INTO material_links(material_id,target_type,target_id,role) VALUES(?,?,?,?)", "m_md002", "course", cid, "code")
+    kb.db.commit()
+
+    # Case 1: dir + pdf + both -> material PDFs go to pdf/materials/
+    out = tmp_path / "mat_both"
+    cfg = E.make_config(
+        "share",
+        courses=["CS301"],
+        formats=["dir", "pdf"],
+        pdf_mode="both",
+        include_materials=True,
+        materials_pdf=True,
+        output=out,
+    )
+    res = E.export_courses(kb, cfg)
+    assert res["options"]["materials_pdf"] is True
+    mat_pdf_dir = out / "pdf" / "materials"
+    assert (mat_pdf_dir / "第1章思维导图.pdf").is_file()
+    assert (mat_pdf_dir / "第2章示例源码.pdf").is_file()
+    # Non-MD material (.pdf) must NOT be re-rendered in pdf/materials/, but stays in markdown/materials/
+    assert not (mat_pdf_dir / "第8章讲义.pdf").exists()
+    assert (out / "markdown" / "materials" / "第8章讲义.pdf").is_file()
+
+    r1 = PdfReader(str(mat_pdf_dir / "第1章思维导图.pdf"))
+    assert len(r1.pages) >= 1
+    import unicodedata
+
+    txt1 = unicodedata.normalize("NFKC", "\n".join(p.extract_text() or "" for p in r1.pages))
+    assert "\x00" not in txt1
+    assert "思维导图" in txt1
+
+    # Case 2: pdf-only per-lecture without explicit --materials -> material PDFs go to materials-pdf/
+    out2 = tmp_path / "mat_only_pdf"
+    cfg2 = E.make_config(
+        "share",
+        courses=["CS301"],
+        formats=["pdf"],
+        pdf_mode="per-lecture",
+        materials_pdf=True,
+        output=out2,
+    )
+    E.export_courses(kb, cfg2)
+    assert (out2 / "materials-pdf" / "第1章思维导图.pdf").is_file()
+    assert (out2 / "materials-pdf" / "第2章示例源码.pdf").is_file()
+    assert not (out2 / "materials-pdf" / "第8章讲义.pdf").exists()
+
+
+# ------------------------------------------------------------------ Standalone --input export
+def _seed_standalone_md_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    # Hidden dir and non-MD file must be ignored
+    (root / ".obsidian").mkdir()
+    (root / ".obsidian" / "secret.md").write_text("# Hidden\n", "utf-8")
+    (root / "knowledge.canvas").write_text('{"nodes":[]}', "utf-8")
+
+    # Local images (standard relative + Obsidian attachments folder)
+    (root / "images").mkdir()
+    Image.new("RGB", (800, 400), (60, 120, 200)).save(root / "images" / "fig1.png", format="PNG")
+    (root / "attachments").mkdir()
+    Image.new("RGB", (1000, 500), (200, 90, 40)).save(root / "attachments" / "pic2.webp", format="WEBP")
+
+    (root / "01-第一章.md").write_text(
+        """---
+title: 第一章基础
+tags: [java]
+---
+
+# 第一章 Java 基础
+
+[[02-第二章|下一章：类与对象]]
+
+标准图片引用：
+![架构图](images/fig1.png)
+
+Obsidian 附件引用：
+![[pic2.webp|500]]
+""",
+        "utf-8",
+    )
+    (root / "02-第二章.md").write_text(
+        """# 第二章 类与对象
+
+公式测试：$a^2 + b^2 = c^2$。
+
+```java
+// [[keep_inside_code]]
+class Hello {}
+```
+""",
+        "utf-8",
+    )
+    return root
+
+
+def test_standalone_input_dry_run_json_and_zip_no_kb(tmp_path, capsys):
+    src_dir = _seed_standalone_md_dir(tmp_path / "Java2自学笔记")
+
+    p = argparse.ArgumentParser(prog="lw")
+    sub = p.add_subparsers(dest="_group")
+    ECLI.spec_export(sub)
+
+    # 1. --dry-run --json without -c: 0B stderr, defaults to per-lecture PDF mode
+    out_dry = tmp_path / "dry_out"
+    args = p.parse_args(["export", "--input", str(src_dir), "-f", "pdf,zip", "-o", str(out_dry), "--dry-run", "--json"])
+    assert args._fn(args) == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    payload = json.loads(cap.out)
+    assert payload["dry_run"] is True
+    assert payload["pdf_mode"] == "per-lecture"
+    assert payload["courses"][0]["course_name"] == "Java2自学笔记"
+    assert payload["courses"][0]["notes"] == 2
+    assert payload["courses"][0]["images"] == 2
+    assert not out_dry.exists()
+
+    # 2. Export directory to ZIP without KB (kb=None)
+    zip_out = tmp_path / "standalone.zip"
+    cfg = E.make_config("share", inputs=[str(src_dir)], formats=["zip"], output=zip_out)
+    res = E.export_courses(None, cfg)
+    assert res["courses"][0]["notes"] == 2
+    assert zip_out.is_file()
+    with zipfile.ZipFile(zip_out) as zf:
+        assert zf.testzip() is None
+        names = zf.namelist()
+        assert any(n.endswith("/01-第一章.md") for n in names)
+        assert any(n.endswith("/02-第二章.md") for n in names)
+        assert any("fig1.png" in n for n in names)
+        assert any("pic2.webp" in n for n in names)
+        assert not any(".obsidian" in n or "secret.md" in n or "knowledge.canvas" in n for n in names)
+
+    # 3. Single file export to dir without KB
+    single_out = tmp_path / "single_dir"
+    cfg_one = E.make_config("share", inputs=[str(src_dir / "01-第一章.md")], formats=["dir"], output=single_out)
+    res_one = E.export_courses(None, cfg_one)
+    assert res_one["courses"][0]["notes"] == 1
+    assert (single_out / "01-第一章.md").is_file()
+    assert len(list((single_out / "assets").rglob("*.*"))) == 2
+
+
+@pytest.mark.skipif(not _browser_available(), reason="No Chrome/Edge/Chromium available for PDF test")
+def test_standalone_input_real_pdf_file_and_dir(tmp_path):
+    from pypdf import PdfReader
+
+    src_dir = _seed_standalone_md_dir(tmp_path / "Java2自学笔记")
+
+    # 1. Single .md file directly to explicit .pdf path
+    single_pdf = tmp_path / "chap1.pdf"
+    cfg_single = E.make_config("share", inputs=[str(src_dir / "01-第一章.md")], formats=["pdf"], output=single_pdf)
+    res_single = E.export_courses(None, cfg_single)
+    assert single_pdf.is_file()
+    assert not res_single["courses"][0]["warnings"]
+    import unicodedata
+
+    r_one = PdfReader(str(single_pdf))
+    assert len(r_one.pages) >= 1
+    txt_one = unicodedata.normalize("NFKC", "\n".join(pg.extract_text() or "" for pg in r_one.pages))
+    assert "下一章:类与对象" in txt_one
+    assert "[[" not in txt_one
+
+    # 2. Whole directory to per-file PDFs + ZIP
+    dir_out = tmp_path / "dir_pdf_zip"
+    cfg_dir = E.make_config("share", inputs=[str(src_dir)], formats=["pdf", "zip"], output=dir_out)
+    assert cfg_dir.pdf_mode == "per-lecture"
+    res_dir = E.export_courses(None, cfg_dir)
+    assert not res_dir["courses"][0]["warnings"]
+    assert (dir_out / "pdf" / "01-第一章.pdf").is_file()
+    assert (dir_out / "pdf" / "02-第二章.pdf").is_file()
+    assert (dir_out / "Java2自学笔记.zip").is_file()
+    r2 = PdfReader(str(dir_out / "pdf" / "02-第二章.pdf"))
+    txt2 = unicodedata.normalize("NFKC", "\n".join(pg.extract_text() or "" for pg in r2.pages))
+    assert "keep_inside_code" in txt2
+    assert "\x00" not in txt2

@@ -1687,6 +1687,120 @@ def _apply_pdf_metadata(pdf_path: Path, opts: RenderOptions, outline_titles: lis
         pypdf_log.setLevel(prev_level)
 
 
+class PdfBrowserSession:
+    """Reusable Playwright Chromium browser for rendering multiple PDFs in one export run."""
+
+    def __init__(self, preferred_browser: str | None = None) -> None:
+        self.preferred_browser = preferred_browser
+        self._pw_cm: Any = None
+        self._pw: Any = None
+        self._browser: Any = None
+        self.failed: bool = False
+        self.error: Exception | None = None
+
+    def __enter__(self) -> PdfBrowserSession:
+        try:
+            from playwright.sync_api import sync_playwright
+
+            channel, exe = detect_pdf_browser(self.preferred_browser)
+            launch_kwargs: dict[str, Any] = {"headless": True}
+            if exe:
+                launch_kwargs["executable_path"] = exe
+            elif channel:
+                launch_kwargs["channel"] = channel
+
+            self._pw_cm = sync_playwright()
+            self._pw = self._pw_cm.__enter__()
+            try:
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
+            except Exception:
+                if channel and not exe:
+                    self._browser = self._pw.chromium.launch(headless=True)
+                else:
+                    raise
+        except Exception as e:  # noqa: BLE001
+            self.failed = True
+            self.error = e
+            self.close()
+        return self
+
+    @property
+    def browser(self) -> Any:
+        return self._browser
+
+    def close(self) -> None:
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._browser = None
+        if self._pw_cm is not None:
+            try:
+                self._pw_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._pw_cm = None
+            self._pw = None
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def _render_page_to_pdf(
+    browser: Any,
+    html_file: Path,
+    out_pdf: Path,
+    opts: RenderOptions,
+    math_errors: list[str],
+    warnings: list[str],
+) -> None:
+    page = browser.new_page()
+    try:
+        page.goto(html_file.as_uri(), wait_until="load", timeout=60_000)
+        page.wait_for_function("() => window.__LW_KATEX_DONE === true", timeout=30_000)
+        # Wait for webfonts and images to finish loading
+        page.evaluate(
+            """async () => {
+                if (document.fonts && document.fonts.ready) {
+                    await document.fonts.ready;
+                }
+                const imgs = Array.from(document.images || []);
+                await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(r => {
+                    img.addEventListener('load', r, { once: true });
+                    img.addEventListener('error', r, { once: true });
+                })));
+            }"""
+        )
+        errs = page.evaluate("() => window.__LW_MATH_ERRORS || []")
+        if isinstance(errs, list):
+            math_errors.extend(str(e) for e in errs)
+            if math_errors:
+                warnings.append(f"有 {len(math_errors)} 处公式 KaTeX 解析告警：{math_errors[0]}")
+
+        margins = _pdf_margin_dict(opts.margin, opts.header_footer)
+        pdf_kwargs: dict[str, Any] = {
+            "path": str(out_pdf),
+            "format": opts.page_size,
+            "margin": margins,
+            "print_background": True,
+            "prefer_css_page_size": False,
+            "outline": True,
+            "tagged": True,
+        }
+        if opts.header_footer:
+            h_tpl, f_tpl = _header_footer_templates(opts)
+            pdf_kwargs["display_header_footer"] = True
+            pdf_kwargs["header_template"] = h_tpl
+            pdf_kwargs["footer_template"] = f_tpl
+        else:
+            pdf_kwargs["display_header_footer"] = False
+
+        page.pdf(**pdf_kwargs)
+    finally:
+        page.close()
+
+
 def render_html_to_pdf(
     html_text: str,
     out_pdf: Path,
@@ -1694,6 +1808,7 @@ def render_html_to_pdf(
     *,
     work_dir: Path | None = None,
     outline_titles: list[str] | None = None,
+    browser_session: PdfBrowserSession | None = None,
 ) -> PdfRenderResult:
     """Render an HTML document to PDF using Playwright Chromium (with Chrome CLI fallback)."""
     out_pdf = out_pdf.resolve()
@@ -1719,72 +1834,24 @@ def render_html_to_pdf(
     try:
         rendered = False
         pw_error: Exception | None = None
-        try:
-            from playwright.sync_api import sync_playwright
-
-            channel, exe = detect_pdf_browser(opts.browser)
-            launch_kwargs: dict[str, Any] = {"headless": True}
-            if exe:
-                launch_kwargs["executable_path"] = exe
-            elif channel:
-                launch_kwargs["channel"] = channel
-
-            with sync_playwright() as p:
-                try:
-                    browser = p.chromium.launch(**launch_kwargs)
-                except Exception:
-                    # Fallback to Playwright's bundled chromium if channel failed
-                    if channel and not exe:
-                        browser = p.chromium.launch(headless=True)
+        if browser_session is not None and browser_session.browser is not None:
+            try:
+                _render_page_to_pdf(browser_session.browser, html_file, out_pdf, opts, math_errors, warnings)
+                rendered = True
+            except Exception as e:  # noqa: BLE001
+                pw_error = e
+        elif browser_session is not None and browser_session.failed:
+            pw_error = browser_session.error
+        else:
+            try:
+                with PdfBrowserSession(opts.browser) as sess:
+                    if sess.browser is not None:
+                        _render_page_to_pdf(sess.browser, html_file, out_pdf, opts, math_errors, warnings)
+                        rendered = True
                     else:
-                        raise
-                try:
-                    page = browser.new_page()
-                    page.goto(html_file.as_uri(), wait_until="load", timeout=60_000)
-                    page.wait_for_function("() => window.__LW_KATEX_DONE === true", timeout=30_000)
-                    # Wait for webfonts and images to finish loading
-                    page.evaluate(
-                        """async () => {
-                            if (document.fonts && document.fonts.ready) {
-                                await document.fonts.ready;
-                            }
-                            const imgs = Array.from(document.images || []);
-                            await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(r => {
-                                img.addEventListener('load', r, { once: true });
-                                img.addEventListener('error', r, { once: true });
-                            })));
-                        }"""
-                    )
-                    errs = page.evaluate("() => window.__LW_MATH_ERRORS || []")
-                    if isinstance(errs, list):
-                        math_errors = [str(e) for e in errs]
-                        if math_errors:
-                            warnings.append(f"有 {len(math_errors)} 处公式 KaTeX 解析告警：{math_errors[0]}")
-
-                    margins = _pdf_margin_dict(opts.margin, opts.header_footer)
-                    pdf_kwargs: dict[str, Any] = {
-                        "path": str(out_pdf),
-                        "format": opts.page_size,
-                        "margin": margins,
-                        "print_background": True,
-                        "prefer_css_page_size": False,
-                        "outline": True,
-                        "tagged": True,
-                    }
-                    if opts.header_footer:
-                        h_tpl, f_tpl = _header_footer_templates(opts)
-                        pdf_kwargs["display_header_footer"] = True
-                        pdf_kwargs["header_template"] = h_tpl
-                        pdf_kwargs["footer_template"] = f_tpl
-                    else:
-                        pdf_kwargs["display_header_footer"] = False
-
-                    page.pdf(**pdf_kwargs)
-                    rendered = True
-                finally:
-                    browser.close()
-        except Exception as e:  # noqa: BLE001
-            pw_error = e
+                        pw_error = sess.error
+            except Exception as e:  # noqa: BLE001
+                pw_error = e
 
         if not rendered:
             # Fallback: direct system Chrome/Edge headless --print-to-pdf

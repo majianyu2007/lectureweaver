@@ -26,5 +26,14 @@ def walk(p: argparse.ArgumentParser, prefix: str, out: list[str]):
 
 lines = ["# 命令参考（自动生成：python scripts/gen_cli_doc.py）", "", "所有命令支持 `--json`。", ""]
 walk(build_parser(), "lw", lines)
-Path(__file__).resolve().parents[1].joinpath("skill/lecture-weaver/references/cli.md").write_text("\n".join(lines) + "\n", "utf-8")
-print(len(lines), "lines")
+content = "\n".join(lines) + "\n"
+target = Path(__file__).resolve().parents[1] / "skill/lecture-weaver/references/cli.md"
+if "--check" in sys.argv[1:]:
+    current = target.read_text("utf-8") if target.is_file() else ""
+    if current != content:
+        print(f"OUT OF SYNC: {target} differs from argparse definitions. Run python scripts/gen_cli_doc.py", file=sys.stderr)
+        sys.exit(1)
+    print("OK:", len(lines), "lines")
+else:
+    target.write_text(content, "utf-8")
+    print(len(lines), "lines")

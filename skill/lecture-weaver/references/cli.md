@@ -246,6 +246,7 @@
 - **`lw export`** — 将课程笔记与截图导出为可分享的目录、ZIP 归档、排版 PDF 或独立单文件 HTML。默认采用 share 预设（隐藏本机 file:// 路径与校园网登录链接、去除私密 frontmatter/来源块，仅打包被引用的截图）；任意参数均可覆盖预设。
   - `--course/-c` 课程名/别名/课程号（模糊匹配，可多次指定）
   - `--all-courses` 导出当前学期所有已有笔记的课程
+  - `--input/-i` 独立导出本地 Markdown 文件或目录（可多次指定，无需 -c 课程名）
   - `--term` 学期，如 2026-2027-1（默认最新学期）
   - `--week/-w` 教学周，如 14 或 10-14
   - `--since` 起始日期（含），如 2026-12-01 或 12-01
@@ -254,7 +255,7 @@
   - `--kind` 笔记类型（逗号分隔或多次指定）：all / lecture / topic / summary(review) / cards / explain（默认 all）
   - `--format/-f` 导出格式（逗号分隔或多次指定）：dir(md) / zip / pdf / html / all（默认 zip）
   - `--output/-o` 输出目录；单课程单文件格式时也可直接填 .zip / .pdf / .html 文件路径（默认 ./<课程名>-导出）
-  - `--pdf-mode` PDF 组织方式：merged（合集一册，默认）/ per-lecture（逐课分册）/ both（两者都生成）
+  - `--pdf-mode` PDF 组织方式：merged（合集一册，课程默认）/ per-lecture（逐课或逐文件分册，--input 默认）/ both（两者都生成）
   - `--merge-md` 在 dir/zip 中额外生成单文件合集 Markdown
   - `--preset` 预设方案：share（对外分享，默认）/ print（打印优化）/ study（复习备考含导读与薄弱点）/ archive（完整归档）
   - `--time-links/--campus-links` 课堂时间链接处理：plain（纯文本 [14:08]）/ keep（保留校园网链接）/ strip（移除）
@@ -266,11 +267,14 @@
   - `--guide/--no-guide` 是否包含课程导读页（00-课程导读）
   - `--learning/--no-learning` 导读页中是否包含个人薄弱点与知识点掌握索引
   - `--materials/--no-materials` 是否附带打包课程关联资料到 materials/
+  - `--materials-pdf/--no-materials-pdf` 导出 PDF 时，将 Markdown（.md）课程资料逐份转为独立 PDF（跳过已有 .pdf 等非 Markdown 资料）
   - `--expand-callouts/--no-expand-callouts` 是否展开折叠 callout（如 [!question]-）
   - `--images` 图片处理：copy（复制到 assets/）/ embed（内嵌 base64）/ omit（省略）
   - `--image-format` 图片格式转换：keep（原格式）/ webp / png / jpg
   - `--image-max-width` 图片最大宽度像素（0=保持原图尺寸；默认 1600）
-  - `--image-quality` webp/jpg 压缩质量（1–100，默认 85）
+  - `--image-quality` webp/jpg 压缩质量（1–100，默认 80）
+  - `--pdf-image-format` PDF 图片嵌入格式：auto（默认，将 webp 与大图不透明 png 转为原生 JPEG 减小体积）/ jpg / png / keep（保持原格式）
+  - `--pdf-image-max-width` PDF 图片最大宽度像素（默认 auto 模式下上限 1440；0=保持原图尺寸；不影响 dir/zip）
   - `--theme` 视觉主题：clean（默认）/ academic / warm / compact
   - `--page-size` PDF 纸张尺寸：A4（默认）/ Letter / B5 / A5
   - `--margin` PDF 页边距：如 18mm 或 compact / normal / wide
