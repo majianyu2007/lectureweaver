@@ -66,7 +66,12 @@ def _class_ids(v) -> list[str]:
     return sorted(set(out))
 
 
-def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, log=print) -> SyncReport:
+def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, log=print, on_progress=None) -> SyncReport:
+    def _prog(stage: str, current: int | None = None, total: int | None = None) -> None:
+        if on_progress is not None:
+            on_progress(stage, current, total)
+
+    _prog("查询当前学期…", None, None)
     y = session.ylb()
     rep = SyncReport()
     terms = y.recent_terms(previous=8) or []
@@ -85,6 +90,7 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
     cal: TermCalendar | None = None
     ehall_sessions: list[dict] = []
     if with_timetable:
+        _prog(f"获取学期 {term_code} 教务课表…", None, None)
         try:
             raw = session.ehall().timetable_raw(term_code)
             cal = calendar_from_ehall(term_code, raw["calendar"][0])
@@ -149,6 +155,7 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
         if row["ylb_course_id"]:
             by_ylb.setdefault(row["ylb_course_id"], cid)
 
+    _prog("获取云课堂课程列表…", None, None)
     rec_courses = y.recording_courses(school_year, term_no) or []
     ylb_course_map: dict[str, str] = {}
     for rc in rec_courses:
@@ -192,7 +199,9 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
         cur = cal.week_of(today)
         last = cur + 1 if cur else (cal.week_count + 4 if today > cal.first_monday else 0)
         weeks = list(range(1, min(last, cal.week_count + 4) + 1)) or None
-    for rc in rec_courses:
+    for idx, rc in enumerate(rec_courses, 1):
+        cname = clean_course_name(rc.get("courseName", "")) or str(rc.get("courseId", ""))
+        _prog(f"同步云课堂录像：{cname}", idx, len(rec_courses))
         cid = ylb_course_map[rc["courseId"]]
         recs = y.all_recordings(rc.get("classIds"), school_year, term_no, weeks=weeks)
         for r in recs:
@@ -215,6 +224,7 @@ def sync(kb: KB, session, term: str | None = None, with_timetable: bool = True, 
         kb.db.commit()
 
     # ---------------------------------------------------------- lectures
+    _prog("匹配课时与课表…", None, None)
     before = {r["id"] for r in kb.q("SELECT id FROM lectures")}
     build_lectures(kb, term_code, cal)
     rep.courses = len(kb.q("SELECT id FROM courses WHERE term=?", term_code))

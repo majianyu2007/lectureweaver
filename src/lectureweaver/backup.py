@@ -50,8 +50,13 @@ def _sha(p: Path) -> str:
     return h.hexdigest()
 
 
-def create(kb: KB, out: Path, sync_vault: bool = True) -> dict:
+def create(kb: KB, out: Path, sync_vault: bool = True, on_progress=None) -> dict:
+    def _prog(stage: str, current: int | None = None, total: int | None = None) -> None:
+        if on_progress is not None:
+            on_progress(stage, current, total)
+
     if sync_vault:
+        _prog("同步笔记目录中的修改…", None, None)
         try:
             from .notes import NoteError, sync_in
 
@@ -67,6 +72,7 @@ def create(kb: KB, out: Path, sync_vault: bool = True) -> dict:
         out = out / f"LectureWeaver-backup-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
+        _prog("生成数据库快照…", None, None)
         snap = Path(td) / "kb.sqlite"
         dst = sqlite3.connect(snap)
         kb.db.commit()
@@ -87,13 +93,17 @@ def create(kb: KB, out: Path, sync_vault: bool = True) -> dict:
                     "excluded": ["密码/API Key（钥匙串）", "Cookie/会话令牌", "本机路径设置", "临时媒体文件"]}
         mpath = Path(td) / "manifest.json"
         mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), "utf-8")
+        _prog("写入压缩归档…", 0, len(files))
         tmp_out = out.with_suffix(out.suffix + ".part")
         with tarfile.open(tmp_out, "w:gz", compresslevel=6) as tar:
             tar.add(mpath, "manifest.json")
             tar.add(snap, "kb.sqlite")
+            done = 1
             for rel in files:
                 if rel != "kb.sqlite":
                     tar.add(kb.root / rel, rel)
+                    done += 1
+                    _prog(f"打包：{rel}", done, len(files))
         os.replace(tmp_out, out)
     return {"path": str(out), "size": out.stat().st_size, "files": len(files), "counts": counts}
 
@@ -165,16 +175,22 @@ def verify_archive(archive: Path) -> dict:
         return res
 
 
-def restore(archive: Path, target: Path, force: bool = False) -> dict:
+def restore(archive: Path, target: Path, force: bool = False, on_progress=None) -> dict:
+    def _prog(stage: str) -> None:
+        if on_progress is not None:
+            on_progress(stage)
+
     archive = Path(archive).expanduser()
     target = Path(target).expanduser()
     staging = Path(tempfile.mkdtemp(prefix="lw-restore-", dir=target.parent if target.parent.exists() else None))
     try:
+        _prog("解压备份归档…")
         with tarfile.open(archive, "r:gz") as tar:
             tar.extractall(staging, members=list(_safe_members(tar)), filter="data")
         manifest = json.loads((staging / "manifest.json").read_text("utf-8"))
         if manifest.get("format", 0) > FORMAT:
             raise BackupError("备份来自更新版本的 LectureWeaver，请先升级")
+        _prog("校验文件完整性与数据库…")
         res = verify_dir(staging, manifest)
         if not res["ok"]:
             raise BackupError("备份校验失败，未做任何改动：\n- " + "\n- ".join(res["problems"]))

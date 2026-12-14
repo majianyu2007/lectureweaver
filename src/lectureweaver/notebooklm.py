@@ -1408,6 +1408,7 @@ async def _web_sync_courses_async(
     granularity: str | None,
     dry_run: bool,
     log: Callable[[str], None],
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     from notebooklm.exceptions import AuthError, AuthExtractionError, HeadlessReauthError, RateLimitError
 
@@ -1417,7 +1418,7 @@ async def _web_sync_courses_async(
 
     try:
         async with _open_web_client(spath) as client:
-            return await _web_sync_with_client(kb, client, courses, granularity, dry_run, log)
+            return await _web_sync_with_client(kb, client, courses, granularity, dry_run, log, on_event=on_event)
     except (AuthError, AuthExtractionError, HeadlessReauthError) as e:
         raise NotebookLMIntegrationError(f"NotebookLM 登录会话已失效，请重新运行 `lw nb login`（{e}）") from e
 
@@ -1429,16 +1430,23 @@ async def _web_sync_with_client(
     granularity: str | None,
     dry_run: bool,
     log: Callable[[str], None],
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     from notebooklm.exceptions import AuthError, AuthExtractionError, HeadlessReauthError, RateLimitError
 
+    def _emit_ev(ev: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev)
+
     if True:
+        _emit_ev({"type": "connect", "message": "正在连接 NotebookLM 并查询账号配额…"})
         source_limit: int | None = None
         tier_val: int | None = None
         with contextlib.suppress(Exception):
             lim = await client.settings.get_account_limits()
             source_limit = lim.source_limit
             tier_val = lim.tier
+        _emit_ev({"type": "account", "tier_label": tier_label(source_limit, tier_val), "source_limit": source_limit})
 
         try:
             remote_nbs = await client.notebooks.list()
@@ -1449,8 +1457,9 @@ async def _web_sync_with_client(
 
         results = []
         any_failed = False
-        for course in courses:
+        for c_idx, course in enumerate(courses, 1):
             cid = course["id"]
+            _emit_ev({"type": "course_start", "course": course["name"], "index": c_idx, "total": len(courses)})
             bundle = build_course_bundle(kb, course, granularity=granularity, source_limit=source_limit, sync_vault=True)
             nb_row = kb.q1("SELECT * FROM nb_notebooks WHERE course_id=? AND backend='web'", cid)
             tracked = {
@@ -1518,10 +1527,26 @@ async def _web_sync_with_client(
             kb.db.commit()
 
             added_titles, updated_titles, removed_titles, failed_items = [], [], [], []
+            _emit_ev({
+                "type": "course_plan",
+                "course": bundle.course_name,
+                "to_upload": len(to_upload),
+                "unchanged": unchanged,
+                "stale": len(stale_keys),
+            })
             with tempfile.TemporaryDirectory(prefix="lw-nb-upload-") as td:
                 td_path = Path(td)
                 for idx, (it, mode) in enumerate(to_upload, 1):
                     verb = "新增" if mode == "add" else "更新"
+                    _emit_ev({
+                        "type": "item_start",
+                        "course": bundle.course_name,
+                        "index": idx,
+                        "total": len(to_upload),
+                        "mode": mode,
+                        "verb": verb,
+                        "title": it.title,
+                    })
                     log(f"[{bundle.course_name}] ({idx}/{len(to_upload)}) {verb}信源：{it.title}")
                     upload_path = it.file_path if it.file_path is not None else it.write_to(td_path / it.filename)
                     try:
@@ -1535,6 +1560,7 @@ async def _web_sync_with_client(
                                 wait_timeout=180.0,
                             )
                         except RateLimitError:
+                            _emit_ev({"type": "item_retry", "course": bundle.course_name, "title": it.title})
                             log(f"[{bundle.course_name}] 触发请求限速，等待 5 秒后重试：{it.title}")
                             await asyncio.sleep(5.0)
                             new_src = await client.sources.add_file(
@@ -1555,6 +1581,7 @@ async def _web_sync_with_client(
                         any_failed = True
                         err_msg = _format_exc(exc)
                         failed_items.append({"key": it.key, "title": it.title, "error": err_msg})
+                        _emit_ev({"type": "item_error", "course": bundle.course_name, "index": idx, "total": len(to_upload), "title": it.title, "error": err_msg})
                         log(f"[{bundle.course_name}] ✗ 上传失败（已清理残留并跳过，下次 sync 可重试）：{it.title} — {err_msg}")
                         continue
 
@@ -1575,6 +1602,7 @@ async def _web_sync_with_client(
                         added_titles.append(it.title)
                     else:
                         updated_titles.append(it.title)
+                    _emit_ev({"type": "item_done", "course": bundle.course_name, "index": idx, "total": len(to_upload), "mode": mode, "title": it.title})
                     if idx < len(to_upload):
                         await asyncio.sleep(0.35)
 
@@ -1846,14 +1874,20 @@ def _gdrive_sync_courses(
     granularity: str | None,
     dry_run: bool,
     log: Callable[[str], None],
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
+    def _emit_ev(ev: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev)
+
     results = []
     with httpx.Client(proxy=outbound_proxy(), timeout=120.0) as hc:
         token = None if dry_run else _gdrive_access_token(hc)
         root_folder_id = _gdrive_ensure_folder(hc, token, "LectureWeaver") if token else None
 
-        for course in courses:
+        for c_idx, course in enumerate(courses, 1):
             cid = course["id"]
+            _emit_ev({"type": "course_start", "course": course["name"], "index": c_idx, "total": len(courses)})
             bundle = build_course_bundle(kb, course, granularity=granularity, source_limit=None, sync_vault=True)
             nb_row = kb.q1("SELECT * FROM nb_notebooks WHERE course_id=? AND backend='gdrive'", cid)
             tracked = {
@@ -1904,8 +1938,24 @@ def _gdrive_sync_courses(
             kb.db.commit()
 
             added_titles, updated_titles, removed_titles, failed_items = [], [], [], []
+            _emit_ev({
+                "type": "course_plan",
+                "course": bundle.course_name,
+                "to_upload": len(to_upload),
+                "unchanged": unchanged,
+                "stale": len(stale_keys),
+            })
             for idx, (it, mode) in enumerate(to_upload, 1):
                 verb = "新增" if mode == "add" else "原地更新"
+                _emit_ev({
+                    "type": "item_start",
+                    "course": bundle.course_name,
+                    "index": idx,
+                    "total": len(to_upload),
+                    "mode": mode,
+                    "verb": verb,
+                    "title": it.title,
+                })
                 log(f"[{bundle.course_name}] ({idx}/{len(to_upload)}) Drive {verb}：{it.title}")
                 raw_bytes = it.content_bytes if it.content_bytes is not None else it.file_path.read_bytes()
                 is_doc = it.mime_type in ("text/markdown", "text/plain")
@@ -1925,11 +1975,13 @@ def _gdrive_sync_courses(
                             f"Google Drive 授权无效或被拒绝（HTTP {exc.response.status_code}），请重新运行 `lw nb login --backend gdrive`"
                         ) from exc
                     failed_items.append({"key": it.key, "title": it.title, "error": str(exc)})
+                    _emit_ev({"type": "item_error", "course": bundle.course_name, "index": idx, "total": len(to_upload), "title": it.title, "error": str(exc)})
                     log(f"[{bundle.course_name}] ✗ Drive 上传失败（已跳过）：{it.title} — {exc}")
                     continue
                 except Exception as exc:  # noqa: BLE001
                     err_msg = _format_exc(exc)
                     failed_items.append({"key": it.key, "title": it.title, "error": err_msg})
+                    _emit_ev({"type": "item_error", "course": bundle.course_name, "index": idx, "total": len(to_upload), "title": it.title, "error": err_msg})
                     log(f"[{bundle.course_name}] ✗ Drive 上传失败（已跳过）：{it.title} — {err_msg}")
                     continue
 
@@ -1943,6 +1995,7 @@ def _gdrive_sync_courses(
                 )
                 kb.db.commit()
                 (added_titles if mode == "add" else updated_titles).append(it.title)
+                _emit_ev({"type": "item_done", "course": bundle.course_name, "index": idx, "total": len(to_upload), "mode": mode, "title": it.title})
 
             for sk in stale_keys:
                 old = tracked[sk]
@@ -1983,6 +2036,7 @@ def sync_courses(
     granularity: str | None = None,
     dry_run: bool = False,
     log: Callable[[str], None] = lambda m: print(m, flush=True),
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     """Validate consent, select target courses, and incrementally sync."""
     if backend not in BACKENDS:
@@ -2004,8 +2058,8 @@ def sync_courses(
     try:
         if backend == "web":
             with with_outbound_proxy():
-                return asyncio.run(_web_sync_courses_async(kb, courses, granularity, dry_run, log))
-        return _gdrive_sync_courses(kb, courses, granularity, dry_run, log)
+                return asyncio.run(_web_sync_courses_async(kb, courses, granularity, dry_run, log, on_event=on_event))
+        return _gdrive_sync_courses(kb, courses, granularity, dry_run, log, on_event=on_event)
     finally:
         if lock_fh is not None:
             with contextlib.suppress(Exception):

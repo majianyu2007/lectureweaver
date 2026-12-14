@@ -40,14 +40,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(prog="lw", description="LectureWeaver 个人课堂知识与学习助手")
     p.add_argument("--version", action="version", version=f"lectureweaver {__version__}")
+    p.add_argument("--no-color", action="store_true", help="禁用彩色与动态终端输出")
     sub = p.add_subparsers(dest="_group", metavar="<命令组>")
     for spec in commands.SPECS:
         spec(sub)
+    try:
+        from .export_cli import spec_export
+    except ImportError:
+        spec_export = None
+    if spec_export is not None:
+        spec_export(sub)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import netfix
+    from . import netfix, ui
 
     # Windows consoles/pipes default to the local code page (e.g. GBK);
     # always emit UTF-8 so Chinese text and symbols never crash output.
@@ -60,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     netfix.install()
     parser = build_parser()
     args = parser.parse_args(argv)
+    ui.configure(no_color=bool(getattr(args, "no_color", False)))
     fn = getattr(args, "_fn", None)
     if fn is None:
         parser.print_help()
@@ -74,23 +82,23 @@ def main(argv: list[str] | None = None) -> int:
         rv = fn(args)
         return int(rv) if isinstance(rv, int) else 0
     except (AuthError, CasError) as e:
-        print(f"登录问题：{e}", file=sys.stderr)
+        ui.err(f"登录问题：{e}")
         if getattr(args, "json", False):
             print(json.dumps({"error": "auth", "kind": e.kind, "message": str(e)}, ensure_ascii=False))
         return 3
     except PlatformError as e:
-        print(f"云课堂出错：{e}。已有的课时和笔记不受影响，稍后重试即可", file=sys.stderr)
+        ui.err(f"云课堂出错：{e}。已有的课时和笔记不受影响，稍后重试即可")
         if getattr(args, "json", False):
             print(json.dumps({"error": "platform", "message": str(e)}, ensure_ascii=False))
         return 4
     except PromptUnavailable as e:
-        print(f"错误：{e}", file=sys.stderr)
+        ui.err(f"错误：{e}")
         return 2
     except KeyboardInterrupt:
-        print("已取消", file=sys.stderr)
+        ui.warn("已取消", stderr=True)
         return 130
     except UserError as e:
-        print(f"错误：{e}", file=sys.stderr)
+        ui.err(f"错误：{e}")
         if getattr(args, "json", False):
             print(json.dumps({"error": "user", "message": str(e)}, ensure_ascii=False))
         return 2
